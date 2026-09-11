@@ -100,7 +100,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String STARTPLAYER_URL = "mska://startplayer";
     public static final String LMS_USERNAME_KEY = "lms-username";
     public static final String LMS_PASSWORD_KEY = "lms-password";
-    private static final String CURRENT_PLAYER_ID_KEY = "current_player_id";
+    static final String CURRENT_PLAYER_ID_KEY = "current_player_id";
     private static final int PAGE_TIMEOUT = 5000; // ms
     private static final int PAGE_GIVE_UP_TIMEOUT = 35000; // ms, with a network connection
     private static final int DISCONNECT_TIMEOUT = 6; // seconds
@@ -836,6 +836,23 @@ public class MainActivity extends AppCompatActivity {
         sendMessageToService(ControlService.ACTIVE_PLAYER, new String[]{activePlayer, activePlayerName});
     }
 
+    @JavascriptInterface
+    public void updateLibrary(String libraryId) {
+        String current = sharedPreferences.getString(LmsBrowseHelper.ACTIVE_LIBRARY_PREF_KEY, null);
+        String updated = Utils.isEmpty(libraryId) || "-1".equals(libraryId) ? null : libraryId;
+        if ((null==current && null==updated) || (null!=current && current.equals(updated))) {
+            return;
+        }
+        SharedPreferences.Editor editor = sharedPreferences.edit();
+        if (null==updated) {
+            editor.remove(LmsBrowseHelper.ACTIVE_LIBRARY_PREF_KEY);
+        } else {
+            editor.putString(LmsBrowseHelper.ACTIVE_LIBRARY_PREF_KEY, updated);
+        }
+        editor.apply();
+        sendMessageToService(ControlService.LIBRARY_CHANGED, null);
+    }
+
     public static Set<String> getLocalIpAddresses() {
         Set<String> addresses = new TreeSet<>();
         try {
@@ -931,6 +948,9 @@ public class MainActivity extends AppCompatActivity {
             if (ControlService.isActive()) {
                 refreshControlService();
             }
+            runOnUiThread(() -> webView.evaluateJavascript(
+                    "try { NativeReceiver.updateLibrary(localStorage.getItem('lms-material::library') || '-1'); } catch(e) {}",
+                    null));
         } else {
             startDisconnectTimer();
         }
