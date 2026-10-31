@@ -62,6 +62,9 @@ public class CometClient {
     private final ScheduledExecutorService httpClientStopper = Executors.newSingleThreadScheduledExecutor();
     private String currentPlayer = null;
     private String subscribedPlayer = null;
+    // A single listener: onConnected() runs again after every rehandshake, and subscribing a new one each time
+    // made every status message be handled once per earlier rehandshake.
+    private final ClientSessionChannel.MessageListener playerStatusListener = this::handlePlayerStatus;
     // Keep server details so that we can detect if changed
     private String serverAddress = "";
     private int serverPort = 9000;
@@ -181,6 +184,9 @@ public class CometClient {
         Utils.debug("");
         connectionState.setConnectionState(ConnectionState.State.CONNECTION_STARTED);
         backgroundHandler.post(() -> {
+            // A connect while connected (e.g. two network changes in a row) would otherwise leave the old client
+            // running alongside the new one, each rehandshaking and receiving player status.
+            disconnectFromServer();
             ServerDiscovery.Server server = new ServerDiscovery.Server(prefs.getString(SettingsActivity.SERVER_PREF_KEY, null));
             if (null == server.ip) {
                 connectionState.setConnectionError(ConnectionState.Error.INVALID_URL);
@@ -351,7 +357,10 @@ public class CometClient {
         Utils.debug("currentPlayer:"+currentPlayer);
         subscribedPlayer = null;
         connectionState.setConnectionState(ConnectionState.State.CONNECTION_COMPLETED);
-        bayeuxClient.getChannel("/"+bayeuxClient.getId() + "/slim/playerstatus/*").subscribe(this::handlePlayerStatus);
+        ClientSessionChannel statusChannel = bayeuxClient.getChannel("/"+bayeuxClient.getId() + "/slim/playerstatus/*");
+        if (!statusChannel.getSubscribers().contains(playerStatusListener)) {
+            statusChannel.subscribe(playerStatusListener);
+        }
         subscribeToPlayer(currentPlayer);
         backgroundHandler.removeMessages(MSG_HANDSHAKE_TIMEOUT);
     }
@@ -491,7 +500,7 @@ public class CometClient {
 
     private void handlePlayerStatus(String id, String mode, String remote_title, String artist, String album, String title,
                                     String artwork_url, String coverid, long duration, long time, int volume,
-                                    long trackId, int rating, int playlistIndex, double playlistTimestamp) {
+                                    long trackId, int rating, int playlistIndex, double playlistTimestamp, boolean powered) {
         PlayerStatus status = new PlayerStatus();
         status.id = id;
         status.timestamp = SystemClock.elapsedRealtime();
@@ -511,6 +520,7 @@ public class CometClient {
         status.rating = rating;
         status.playlistIndex = playlistIndex;
         status.playlistTimestamp = playlistTimestamp;
+        status.powered = powered;
         if (!Utils.isEmpty(artwork_url)) {
             String resolved = resolveImageUrl(artwork_url);
             if (!Utils.isEmpty(resolved)) {
@@ -576,6 +586,11 @@ public class CometClient {
         return null==val ? -1 : Math.round(Math.abs(parseFloat(val)));
     }
 
+    // Missing values count as on/connected.
+    private boolean isPowered(Object power, Object connected) {
+        return (null==power || 0!=parseFloat(power)) && (null==connected || 0!=parseFloat(connected));
+    }
+
     private String getString(JSONObject json, String key) {
         try {
             return json.getString(key);
@@ -622,11 +637,13 @@ public class CometClient {
                         track.optLong("id", 0),
                         Math.round(getFloat(track, "rating")),
                         response.has("playlist_cur_index") ? (int) getFloat(response, "playlist_cur_index") : -1,
-                        response.optDouble("playlist_timestamp", 0));
+                        response.optDouble("playlist_timestamp", 0),
+                        isPowered(response.opt("power"), response.opt("player_connected")));
                 return;
             }
         }
-        handlePlayerStatus(id, getString(response, "mode"), null, null, null, null, null, null, 0, 0, volume, 0, 0, -1, 0);
+        handlePlayerStatus(id, getString(response, "mode"), null, null, null, null, null, null, 0, 0, volume, 0, 0, -1, 0,
+                isPowered(response.opt("power"), response.opt("player_connected")));
     }
 
     @SuppressWarnings("unchecked")
@@ -659,9 +676,11 @@ public class CometClient {
                     parseLong(track.get("id")),
                     Math.round(parseFloat(track.get("rating"))),
                     null==messageData.get("playlist_cur_index") ? -1 : (int) parseFloat(messageData.get("playlist_cur_index")),
-                    parseDouble(messageData.get("playlist_timestamp")));
+                    parseDouble(messageData.get("playlist_timestamp")),
+                    isPowered(messageData.get("power"), messageData.get("player_connected")));
         } else {
-            handlePlayerStatus(playerId, (String)messageData.get("mode"), null, null, null, null, null, null, 0, 0, volume, 0, 0, -1, 0);
+            handlePlayerStatus(playerId, (String)messageData.get("mode"), null, null, null, null, null, null, 0, 0, volume, 0, 0, -1, 0,
+                    isPowered(messageData.get("power"), messageData.get("player_connected")));
         }
     }
 }
