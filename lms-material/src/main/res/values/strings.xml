@@ -19,7 +19,7 @@
     <string name="scale">Scale</string>
     <string name="scale_summary">Set zoom level.\n\nNOTE: You may need to restart the application for zoom changes to be correct.</string>
     <string name="waiting_for_network">Waiting for network</string>
-    <string name="still_connecting">Connecting to Lyrion Server…</string>
+    <string name="still_connecting">Connecting to Lyrion Serverâ€¦</string>
     <string name="open_settings">Open Settings</string>
     <string name="server_address">Server IP address or hostname</string>
     <string name="ok">OK</string>
@@ -42,6 +42,7 @@
     <string name="advanced">Advanced</string>
     <string name="default_player">Default player</string>
     <string name="default_player_summary">Set name, or ID, of default player.</string>
+    <string name="use_current_player">Use current player (%1$s)</string>
     <string name="single_player">Only control default</string>
     <string name="single_player_summary">Only show, and control, the default player (as configured above).</string>
     <string name="url_handler_label">Choose player and action</string>
@@ -86,4 +87,18 @@
     <string name="kiosk_pin_mismatch">PINs do not match</string>
     <string name="swap_vol_keys">Swap volume keys if landscape</string>
     <string name="swap_vol_keys_summary">When device is in landscape mode then pressing the device\'s volume down key will increment the player\'s volume, end vice versa.</string>
+    <string name="android_auto">Android Auto</string>
+    <string name="auto_tab_order">Tab order</string>
+    <string name="auto_tab_albums">Albums</string>
+    <string name="auto_tab_artists">Artists</string>
+    <string name="auto_tab_favorites">Favorites</string>
+    <string name="auto_tab_playlists">Playlists</string>
+    <string name="auto_tab_players">Players</string>
+    <string name="auto_tab_libraries">Libraries</string>
+    <string name="move_up">Move up</string>
+    <string name="move_down">Move down</string>
+    <string name="reset">Reset</string>
+    <string name="rating">Rating</string>
+    <string name="queue">Queue</string>
+    <string name="auto_album_click">When an album is selected</string>
 </resources>
