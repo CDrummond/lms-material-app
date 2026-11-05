@@ -98,6 +98,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private static final String ACTION_POWER = "power";
     private static final String ACTION_QUIT = "quit";
     private static final String ACTION_RATE = "rate";
+    private static final String ACTION_SHUFFLE = "shuffle";
     private static final int RATING_REFRESH_MS = 1000;
     private static final int COMMAND_STATUS_REFRESH_MS = 500;
     private static final int PLAY_STATUS_REFRESH_MS = 2000;
@@ -113,6 +114,8 @@ public class ControlService extends MediaBrowserServiceCompat {
     // With "Ignore the car's play on connect", a play from Android Auto this soon after the car connects is dropped
     // (seen 2-13 s after the connect, with Android Auto's "Start music automatically" off).
     private static final long CONNECT_PLAY_IGNORE_MS = 15000;
+    // "Resume after reconnecting": the state saved when the car disconnected (a CarResume), until it is resumed.
+    private static final String CAR_RESUME_STATE_PREF_KEY = "auto_resume_state";
     // How long to wait for the local player app to show up in LMS after starting it.
     private static final int AUTO_PLAYER_TIMEOUT_MS = 20000;
     // On car connect, restart the player app if the default player is not connected after this long...
@@ -245,9 +248,22 @@ public class ControlService extends MediaBrowserServiceCompat {
     private String resumePlayer;
     private long resumeTrackId;
     private long resumeTime;
+    // "Resume after reconnecting": loaded on car connect, played once the player is on if it hasn't moved on since
+    // (cleared then either way). Main thread only.
+    private CarResume carResume;
+    private boolean carResumeChecking;
+    private boolean carResumePlay; // a play arrived during the check
+    // The player last seen playing, and when (elapsedRealtime, also set when it stops playing): whether it was
+    // playing shortly before the car disconnected.
+    private String playingPlayer;
+    private long playingSeenAt;
     private boolean carConnected;
     private boolean carStateConnected; // last state read from Android Auto's car connection provider
     private BroadcastReceiver carConnectionReceiver;
+    // While the car is connected: has the Rediscover Releases plugin changed its list (rebuilt, or albums played in
+    // full removed)? Then Android Auto reloads it. The plugin cleans up a few minutes after a listed album is played.
+    private static final long REDISCOVER_CHECK_MS = 10 * 60 * 1000L;
+    private final Runnable rediscoverCheck = this::checkRediscover;
     private final Runnable commandStatusRefresh = () -> {
         if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
             cometClient.getPlayerStatus(MainActivity.activePlayer);
@@ -265,6 +281,24 @@ public class ControlService extends MediaBrowserServiceCompat {
     private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (sharedPreferences, key) -> {
         if (AutoTabOrder.PREF_KEY.equals(key)) {
             notifyChildrenChanged(LmsBrowseHelper.ROOT_ID);
+        } else if (SettingsActivity.RESUME_ON_CONNECT_PREF_KEY.equals(key)) {
+            if (!sharedPreferences.getBoolean(key, false)) {
+                handler.post(() -> {
+                    clearCarResumeState();
+                    sharedPreferences.edit().remove(CAR_RESUME_STATE_PREF_KEY).apply();
+                });
+            }
+        } else if (LmsBrowseHelper.SHOW_REDISCOVER_PREF_KEY.equals(key)) {
+            notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID);
+        } else if (LmsBrowseHelper.SHOW_UNPLAYED_PREF_KEY.equals(key)) {
+            notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID);
+            getBrowseHelper().prefetchPlayCounts();
+        } else if (LmsBrowseHelper.ACTIVE_LIBRARY_PREF_KEY.equals(key)) {
+            // Also set from the phone UI (MainActivity syncs the two both ways).
+            getBrowseExecutor().execute(() -> {
+                getBrowseHelper().clearLibraryCaches();
+                handler.post(() -> selectionChanged(false));
+            });
         } else if (MainActivity.CURRENT_PLAYER_ID_KEY.equals(key)) {
             String player = sharedPreferences.getString(key, null);
             if (null!=player && player.equals(selectedHere)) {
@@ -516,11 +550,18 @@ public class ControlService extends MediaBrowserServiceCompat {
     private synchronized MediaSessionCompat.Callback getMediaSessionCallback() {
         if (null==mediaSessionCallback) {
             mediaSessionCallback = new MediaSessionCompat.Callback() {
-                // Media keys (the car's play on connect is one) arrive here before onPlay/onPause; a tap on
-                // Android Auto's screen calls those directly.
+                // Media keys (e.g. a car's buttons) arrive here before onPlay/onPause; a tap on Android Auto's
+                // screen calls those directly. Logged to tell the car's own play (after it is switched off and on
+                // with Android Auto still connected) from the driver's.
                 @Override
                 public boolean onMediaButtonEvent(Intent mediaButtonEvent) {
                     KeyEvent event = mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (null!=event) {
+                        Utils.debug(KeyEvent.keyCodeToString(event.getKeyCode()) + " " +
+                                (KeyEvent.ACTION_DOWN==event.getAction() ? "down" : "up") + ", repeat:" +
+                                event.getRepeatCount() + ", device:" + event.getDeviceId() + ", source:0x" +
+                                Integer.toHexString(event.getSource()) + ", from " + controllerName());
+                    }
                     if (null!=event && KeyEvent.ACTION_DOWN==event.getAction()) {
                         mediaKeyCode = event.getKeyCode();
                         mediaKeyAt = SystemClock.elapsedRealtime();
@@ -538,10 +579,11 @@ public class ControlService extends MediaBrowserServiceCompat {
                         return;
                     }
                     playOnPlayer(() -> {
-                        sendCommand(PLAY_COMMAND);
-                        // Resuming, LMS's first status can still have the old time (seen: the track's end), and
-                        // nothing is pushed while a track plays on.
-                        handler.postDelayed(commandStatusRefresh, PLAY_STATUS_REFRESH_MS);
+                        if (null!=carResume) {
+                            checkCarResume(true);
+                        } else {
+                            playCurrent();
+                        }
                     });
                 }
 
@@ -570,6 +612,7 @@ public class ControlService extends MediaBrowserServiceCompat {
                 @Override
                 public void onSkipToQueueItem(long id) {
                     // Queue item IDs are LMS playlist indexes
+                    clearCarResume("queue item played");
                     playOnPlayer(() -> sendCommand(new String[]{"playlist", "index", Long.toString(id)}));
                 }
 
@@ -586,6 +629,20 @@ public class ControlService extends MediaBrowserServiceCompat {
                         });
                         return;
                     }
+                    if (LmsBrowseHelper.isQueueAdd(mediaId)) {
+                        // Adding counts as playing (with "Only control default" the player is switched on, or
+                        // its app started, first), as adding to an empty queue starts playback.
+                        PlayRequests.Request request = newPlayRequest();
+                        // Checked on the main thread, then added on the browse executor (it reads the queue first).
+                        getBrowseExecutor().execute(() -> switchOnForPlay(request, () -> getBrowseExecutor().execute(() -> {
+                            if (playRequests.isWanted(request, MainActivity.activePlayer)) {
+                                handler.post(getBrowseHelper().addToQueue(mediaId)
+                                        ? ControlService.this::playbackRequested : commandStatusRefresh);
+                            }
+                        })));
+                        return;
+                    }
+                    clearCarResume("played from browse");
                     PlayRequests.Request request = newPlayRequest();
                     getBrowseExecutor().execute(() -> switchOnForPlay(request, () -> {
                         if (getBrowseHelper().playMediaId(mediaId)) {
@@ -601,6 +658,7 @@ public class ControlService extends MediaBrowserServiceCompat {
                         playOnPlayer(() -> sendCommand(PLAY_COMMAND));
                         return;
                     }
+                    clearCarResume("played from search");
                     PlayRequests.Request request = newPlayRequest();
                     getBrowseExecutor().execute(() -> {
                         // Searched first: a Pause during a slow search still stops the play.
@@ -623,6 +681,11 @@ public class ControlService extends MediaBrowserServiceCompat {
                         quit();
                     } else if (ACTION_POWER.equals(action)) {
                         powerPressed();
+                    } else if (ACTION_SHUFFLE.equals(action)) {
+                        // Toggle LMS's shuffle mode (it then lists the queue in the shuffled order; off restores it).
+                        if (null!=lastStatus) {
+                            sendCommand(new String[]{"playlist", "shuffle", 0==lastStatus.shuffle ? "1" : "0"});
+                        }
                     } else if (ACTION_RATE.equals(action)) {
                         if (canRate()) {
                             long now = SystemClock.elapsedRealtime();
@@ -680,6 +743,10 @@ public class ControlService extends MediaBrowserServiceCompat {
         // Android Auto draws custom action icons in one colour, so the state is shown by the icon's shape.
         boolean powered = null!=lastStatus && lastStatus.powered && null!=lastStatus.id && lastStatus.id.equals(MainActivity.activePlayer);
         builder.addCustomAction(ACTION_POWER, getString(R.string.power), powered ? R.drawable.ic_power_on : R.drawable.ic_power_off);
+        if (null!=lastStatus && lastStatus.playlistIndex >= 0 && null!=lastStatus.id && lastStatus.id.equals(MainActivity.activePlayer)) {
+            builder.addCustomAction(ACTION_SHUFFLE, getString(R.string.shuffle),
+                    0==lastStatus.shuffle ? R.drawable.ic_shuffle_off : R.drawable.ic_shuffle);
+        }
         // In the car Android Auto restarts the app straight away, so Quit would only restart the player app.
         if (!carConnected) {
             builder.addCustomAction(ACTION_QUIT, getString(R.string.quit), R.drawable.ic_action_quit);
@@ -863,9 +930,14 @@ public class ControlService extends MediaBrowserServiceCompat {
         if (null!=cometClient && cometClient.isConnected() && null!=status && (null==lastStatus || (status.id.equals(lastStatus.id) && !lastStatus.isPlaying && status.isPlaying))) {
             cometClient.getPlayerStatus(status.id);
         }
+        if (null!=status && (status.isPlaying || (null!=lastStatus && lastStatus.isPlaying && status.id.equals(lastStatus.id)))) {
+            playingPlayer = status.id;
+            playingSeenAt = SystemClock.elapsedRealtime();
+        }
         lastStatus = status;
         checkResumePosition(status);
         handler.post(() -> scheduleStatusChecks(status));
+        handler.post(() -> carResumeStatus(status));
         handler.post(this::updateNotification);
         handler.post(this::updateMediaSession);
     }
@@ -1567,6 +1639,191 @@ public class ControlService extends MediaBrowserServiceCompat {
         return !Utils.isEmpty(playerApp) && !LocalPlayer.NO_PLAYER.equals(playerApp);
     }
 
+    private void playCurrent() {
+        sendCommand(PLAY_COMMAND);
+        // Resuming, LMS's first status can still have the old time (seen: the track's end), and
+        // nothing is pushed while a track plays on.
+        handler.postDelayed(commandStatusRefresh, PLAY_STATUS_REFRESH_MS);
+    }
+
+    // "Resume after reconnecting": the car disconnected, remember the active player's track and position.
+    private void saveCarState() {
+        if (null!=carResume) {
+            // Not resumed during this drive: keep the saved state for the next one.
+            Utils.debug("Keeping the state saved for " + carResume.player);
+            carResume = null;
+            return;
+        }
+        String playerId = MainActivity.activePlayer;
+        if (!prefs.getBoolean(SettingsActivity.RESUME_ON_CONNECT_PREF_KEY, false) || Utils.isEmpty(playerId)) {
+            return;
+        }
+        PlayerStatus status = lastStatus;
+        long sincePlaying = playerId.equals(playingPlayer) ? SystemClock.elapsedRealtime() - playingSeenAt : -1;
+        getBrowseExecutor().execute(() -> {
+            CarResume state = fetchCarState(playerId, status, sincePlaying);
+            Utils.debug("Saving car state: " + state);
+            if (null==state) {
+                prefs.edit().remove(CAR_RESUME_STATE_PREF_KEY).apply();
+            } else {
+                prefs.edit().putString(CAR_RESUME_STATE_PREF_KEY, state.serialize()).apply();
+            }
+        });
+    }
+
+    // The player's current track and position, from LMS, or from the last status if LMS can't be reached; null if
+    // it wasn't playing (CarResume.wasPlaying; sincePlaying: ms since it was last seen playing, -1 if not).
+    // Called on the browse executor.
+    private CarResume fetchCarState(String playerId, PlayerStatus status, long sincePlaying) {
+        try {
+            if (null==rpc) {
+                rpc = new JsonRpc(getApplicationContext());
+            }
+            JSONObject response = rpc.sendMessageSync(playerId, new String[]{"status", "-", "1", "tags:"}, 3000);
+            JSONObject result = null==response ? null : response.optJSONObject("result");
+            JSONArray loop = null==result ? null : result.optJSONArray("playlist_loop");
+            JSONObject track = null==loop ? null : loop.optJSONObject(0);
+            if (null!=result) {
+                String mode = result.optString("mode");
+                if (!CarResume.wasPlaying(mode, sincePlaying)) {
+                    Utils.debug("Not playing (" + mode + ", last played " + (sincePlaying < 0 ? "-" : (sincePlaying / 1000) + " s") + " ago)");
+                    return null;
+                }
+                if (null!=track && track.optLong("id", 0) > 0) {
+                    return new CarResume(playerId, track.optLong("id", 0), result.optInt("playlist_cur_index", 0),
+                            (long) (result.optDouble("time", 0) * 1000.0));
+                }
+            }
+        } catch (Exception e) {
+            Utils.debug("Failed to read the status: " + e.getMessage());
+        }
+        if (null==status || !playerId.equals(status.id) || status.trackId <= 0 || status.playlistIndex < 0 ||
+                !CarResume.wasPlaying(status.isPlaying ? "play" : status.mode, sincePlaying)) {
+            return null;
+        }
+        return new CarResume(playerId, status.trackId, status.playlistIndex, status.isPlaying
+                ? status.time + SystemClock.elapsedRealtime() - status.timestamp : status.time);
+    }
+
+    // The car connected: load the state saved at the last disconnect, to be played once the player is on.
+    private void loadCarResume() {
+        clearCarResumeState();
+        if (!prefs.getBoolean(SettingsActivity.RESUME_ON_CONNECT_PREF_KEY, false)) {
+            return;
+        }
+        // On the browse executor: saving at the last disconnect may still be running there.
+        getBrowseExecutor().execute(() -> {
+            CarResume resume = CarResume.parse(prefs.getString(CAR_RESUME_STATE_PREF_KEY, null));
+            if (null==resume) {
+                return;
+            }
+            handler.post(() -> {
+                if (!carConnected) {
+                    return;
+                }
+                Utils.debug("To resume: " + resume);
+                carResume = resume;
+                carResumeStatus(lastStatus);
+            });
+        });
+    }
+
+    // A status of the active player: resume once the player is on and connected.
+    private void carResumeStatus(PlayerStatus status) {
+        CarResume resume = carResume;
+        if (null==resume || null==status || !resume.player.equals(status.id) || !status.powered ||
+                status.playlistIndex < 0) {
+            return;
+        }
+        checkCarResume(false);
+    }
+
+    // Play from the saved position if the player is where the car left it: the same track current at the same
+    // queue index, and not played on past the saved position (a restarted player is at 0:00). If it moved on
+    // since, nothing is resumed (and play, a play from a controller during the check, just plays).
+    private void checkCarResume(boolean play) {
+        carResumePlay |= play;
+        CarResume resume = carResume;
+        if (null==resume || carResumeChecking) {
+            return;
+        }
+        carResumeChecking = true;
+        getBrowseExecutor().execute(() -> {
+            boolean ok = false;
+            boolean playing = false;
+            int current = -1;
+            long currentTrack = 0;
+            long time = 0;
+            try {
+                if (null==rpc) {
+                    rpc = new JsonRpc(getApplicationContext());
+                }
+                JSONObject response = rpc.sendMessageSync(resume.player, new String[]{"status", "-", "1", "tags:"}, 3000);
+                JSONObject result = null==response ? null : response.optJSONObject("result");
+                if (null!=result) {
+                    ok = true;
+                    playing = "play".equals(result.optString("mode"));
+                    current = result.optInt("playlist_cur_index", -1);
+                    time = "stop".equals(result.optString("mode")) ? 0 : (long) (result.optDouble("time", 0) * 1000.0);
+                    JSONArray loop = result.optJSONArray("playlist_loop");
+                    JSONObject track = null==loop ? null : loop.optJSONObject(0);
+                    currentTrack = null==track ? 0 : track.optLong("id", 0);
+                }
+            } catch (Exception e) {
+                Utils.debug("Failed to read the status: " + e.getMessage());
+            }
+            boolean read = ok;
+            boolean isPlaying = playing;
+            int currentIndex = current;
+            long trackId = currentTrack;
+            long position = time;
+            handler.post(() -> carResumeChecked(resume, read, isPlaying, currentIndex, trackId, position));
+        });
+    }
+
+    private void carResumeChecked(CarResume resume, boolean ok, boolean playing, int current, long trackId, long time) {
+        carResumeChecking = false;
+        boolean play = carResumePlay;
+        carResumePlay = false;
+        if (resume != carResume || !ok || !resume.player.equals(MainActivity.activePlayer)) {
+            // Cleared meanwhile, or the status couldn't be read (tried again on the next status).
+            if (play) {
+                playCurrent();
+            }
+            return;
+        }
+        String moved = CarResume.movedOn(resume, current, trackId, time);
+        if (null!=moved) {
+            clearCarResume(moved);
+            if (play) {
+                playCurrent();
+            }
+            return;
+        }
+        clearCarResume("playing from " + Utils.timeStr(resume.time));
+        // Seeked to once it plays.
+        saveResumePosition(resume.player, resume.trackId, resume.time);
+        if (playing) {
+            handler.removeCallbacks(commandStatusRefresh);
+            handler.post(commandStatusRefresh);
+        } else {
+            playCurrent();
+        }
+    }
+
+    private void clearCarResume(String reason) {
+        if (null!=carResume) {
+            Utils.debug("Car state resumed or dropped: " + reason);
+            prefs.edit().remove(CAR_RESUME_STATE_PREF_KEY).apply();
+        }
+        clearCarResumeState();
+    }
+
+    private void clearCarResumeState() {
+        carResume = null;
+        carResumePlay = false;
+    }
+
     // Main thread only; play is run on the main thread.
     private void playOnPlayer(Runnable play) {
         PlayRequests.Request request = newPlayRequest();
@@ -1675,10 +1932,27 @@ public class ControlService extends MediaBrowserServiceCompat {
                     } else {
                         carConnected = false;
                         lastAutoConnect = 0; // the debounce is only for repeats within one connection
+                        saveCarState();
                         updateMediaSession();
                     }
                 }
             });
+        });
+    }
+
+    private void checkRediscover() {
+        handler.removeCallbacks(rediscoverCheck);
+        if (!carConnected) {
+            return;
+        }
+        handler.postDelayed(rediscoverCheck, REDISCOVER_CHECK_MS);
+        getBrowseExecutor().execute(() -> {
+            if (getBrowseHelper().rediscoverChanged()) {
+                handler.post(() -> {
+                    notifyChildrenChanged(LmsBrowseHelper.ALBUMS_REDISCOVER_ID);
+                    notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID); // an emptied list hides the entry
+                });
+            }
         });
     }
 
@@ -1699,6 +1973,10 @@ public class ControlService extends MediaBrowserServiceCompat {
         }
         lastAutoConnect = now;
         Utils.debug("Android Auto connected");
+        loadCarResume();
+        getBrowseHelper().prefetchDailyLists();
+        handler.removeCallbacks(rediscoverCheck);
+        handler.postDelayed(rediscoverCheck, REDISCOVER_CHECK_MS);
         // Queued before Android Auto's first loadChildren, so the root and its lists use a valid selection.
         getBrowseExecutor().execute(() -> {
             if (getBrowseHelper().ensureLibrarySelected()) {

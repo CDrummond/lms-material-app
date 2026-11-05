@@ -96,12 +96,30 @@
     <string name="auto_tab_playlists">Playlists</string>
     <string name="auto_tab_players">Players</string>
     <string name="auto_tab_libraries">Libraries</string>
+    <string name="auto_tab_copy_queue">Copy Queue From Player</string>
+    <string name="copy_queue_none">No other player has a queue</string>
+    <string name="auto_show_unplayed">Show Unplayed Albums</string>
+    <string name="auto_show_unplayed_summary">Add an item in the Albums Tab that shows a list of all albums that have never been played.</string>
+    <string name="auto_show_rediscover">Include Rediscover Albums list</string>
+    <string name="auto_show_rediscover_summary">Show the Rediscover Albums list under Albums: the same albums as Material\'s Rediscover Releases row. Requires the Rediscover Releases plugin on the LMS server.</string>
+    <string name="rediscover_plugin_missing_title">Rediscover Releases plugin not found</string>
+    <string name="rediscover_plugin_missing">The LMS server doesn\'t have the Rediscover Releases plugin, so Android Auto can\'t show Rediscover Albums. Install it in LMS under Settings › Manage Plugins, after adding this repository under Additional Repositories:\n\n%1$s</string>
+    <string name="rediscover_plugin_missing_summary">Warning: the Rediscover Releases plugin was not found on the LMS server, so the list is hidden. Install the plugin on the server, or switch this off.</string>
+    <string name="rediscover_plugin_unknown">Could not reach the LMS server to check for the Rediscover Releases plugin.</string>
+    <string name="rediscover_repo_url" translatable="false">https://arigit.github.io/LMS-Rediscover-Your-Music/repo.xml</string>
     <string name="move_up">Move up</string>
     <string name="move_down">Move down</string>
     <string name="reset">Reset</string>
     <string name="rating">Rating</string>
+    <string name="add_to_queue">Add to queue</string>
+    <string name="play_album">Play album</string>
+    <string name="rediscover_albums">Rediscover Albums</string>
+    <string name="unplayed_albums">Unplayed Albums</string>
+    <string name="shuffle">Shuffle</string>
     <string name="queue">Queue</string>
     <string name="auto_album_click">When an album is selected</string>
     <string name="auto_ignore_connect_play">Ignore the car\'s play on connect</string>
     <string name="auto_ignore_connect_play_summary">Some cars send play a few seconds after connecting, which starts music even with Android Auto\'s \'Start music automatically\' off. Ignore a play from Android Auto in the first 15 seconds after the car connects.</string>
+    <string name="auto_resume_on_connect">Resume after reconnecting</string>
+    <string name="auto_resume_on_connect_summary">When the car disconnects, remember the track and position. On the next connect, play from there if the player hasn\'t been used since.</string>
 </resources>
