@@ -10,3 +10,4 @@
 • Add German translation - thanks to networxnet.
 • Don't crash on a call when there is no current player - thanks to Ari.
 • Add Android Auto browsing and playback controls - thanks to arigit and chrober.
+• Improve Android Auto connection and player startup handling - thanks to arigit.
