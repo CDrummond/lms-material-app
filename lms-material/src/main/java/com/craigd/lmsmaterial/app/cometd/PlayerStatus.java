@@ -33,11 +33,12 @@ public class PlayerStatus {
     public boolean powered = true; // switched on, and connected to LMS
     public int shuffle = 0; // LMS shuffle mode: 0 off, 1 by song, 2 by album
     public boolean pushed = false; // from a CometD push, not a status read
+    public String ipPort; // the player's connection to LMS (address:port), null while it isn't connected
 
     @NonNull
     @Override
     public String toString() {
-        return "id:"+id+", title:"+title+", artist:"+artist+", album:"+album+", cover:"+cover+", duration:"+Utils.timeStr(duration)+", time:"+Utils.timeStr(time)+", mode:"+mode+", isPlaying:"+isPlaying+", volume:"+volume+", trackId:"+trackId+", rating:"+rating+", playlistIndex:"+playlistIndex+", powered:"+powered+", shuffle:"+shuffle;
+        return "id:"+id+", title:"+title+", artist:"+artist+", album:"+album+", cover:"+cover+", duration:"+Utils.timeStr(duration)+", time:"+Utils.timeStr(time)+", mode:"+mode+", isPlaying:"+isPlaying+", volume:"+volume+", trackId:"+trackId+", rating:"+rating+", playlistIndex:"+playlistIndex+", powered:"+powered+", shuffle:"+shuffle+", ip:"+ipPort;
     }
 
     public String display() {

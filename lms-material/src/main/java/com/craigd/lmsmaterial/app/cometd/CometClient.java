@@ -501,9 +501,10 @@ public class CometClient {
     private void handlePlayerStatus(String id, String mode, String remote_title, String artist, String album, String title,
                                     String artwork_url, String coverid, long duration, long time, int volume,
                                     long trackId, int rating, int playlistIndex, double playlistTimestamp, boolean powered, int shuffle,
-                                    boolean pushed) {
+                                    String ipPort, boolean pushed) {
         PlayerStatus status = new PlayerStatus();
         status.pushed = pushed;
+        status.ipPort = ipPort;
         status.id = id;
         status.timestamp = SystemClock.elapsedRealtime();
         status.mode = mode;
@@ -679,13 +680,13 @@ public class CometClient {
                         response.has("playlist_cur_index") ? (int) getFloat(response, "playlist_cur_index") : -1,
                         response.optDouble("playlist_timestamp", 0),
                         isPowered(response.opt("power"), response.opt("player_connected")),
-                        response.optInt("playlist shuffle", 0), false);
+                        response.optInt("playlist shuffle", 0), response.optString("player_ip", null), false);
                 return;
             }
         }
         handlePlayerStatus(id, getString(response, "mode"), null, null, null, null, null, null, 0, 0, volume, 0, 0, -1, 0,
                 isPowered(response.opt("power"), response.opt("player_connected")),
-                        response.optInt("playlist shuffle", 0), false);
+                        response.optInt("playlist shuffle", 0), response.optString("player_ip", null), false);
     }
 
     @SuppressWarnings("unchecked")
@@ -720,11 +721,11 @@ public class CometClient {
                     null==messageData.get("playlist_cur_index") ? -1 : (int) parseFloat(messageData.get("playlist_cur_index")),
                     parseDouble(messageData.get("playlist_timestamp")),
                     isPowered(messageData.get("power"), messageData.get("player_connected")),
-                    (int) parseFloat(messageData.get("playlist shuffle")), true);
+                    (int) parseFloat(messageData.get("playlist shuffle")), (String)messageData.get("player_ip"), true);
         } else {
             handlePlayerStatus(playerId, (String)messageData.get("mode"), null, null, null, null, null, null, 0, 0, volume, 0, 0, -1, 0,
                     isPowered(messageData.get("power"), messageData.get("player_connected")),
-                    (int) parseFloat(messageData.get("playlist shuffle")), true);
+                    (int) parseFloat(messageData.get("playlist shuffle")), (String)messageData.get("player_ip"), true);
         }
     }
 }

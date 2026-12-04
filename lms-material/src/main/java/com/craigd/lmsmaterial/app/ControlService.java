@@ -269,6 +269,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private CarResume carResume;
     // The car resume whose seek to the saved position (resumePlayer, ...) hasn't happened yet. Guarded by this.
     private CarResume carResumeSeeking;
+    private final ReconnectStop reconnectStop = new ReconnectStop(); // guarded by this
     private volatile long pauseSentAt; // elapsedRealtime of the last pause sent to LMS from here
     private volatile long powerOffSentAt; // ... and of the last Power off
     private boolean carResumeChecking;
@@ -1019,7 +1020,7 @@ public class ControlService extends MediaBrowserServiceCompat {
             playingPlayer = status.id;
             playingSeenAt = SystemClock.elapsedRealtime();
         }
-        checkStoppedWhilePaused(lastStatus, status);
+        checkStoppedWhilePaused(status);
         lastStatus = status;
         checkResumePosition(status);
         handler.post(() -> {
@@ -1675,19 +1676,19 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     // LMS stops a paused player that reconnects (its state table: ContinuePlay while paused -> _Stop), e.g. after
     // the phone changed networks, and playing it then starts the track at 0:00. Keep the paused position: it is
-    // shown while stopped and seeked to once the track plays (as after Power off). Not after a Power off from here,
-    // which has its own handling (players set to stop at power off are left alone). Called with the status lock held.
-    private void checkStoppedWhilePaused(PlayerStatus before, PlayerStatus now) {
-        if (null==before || null==now || !now.id.equals(before.id) || !"pause".equals(before.mode) ||
-                !"stop".equals(now.mode) || !before.powered || !now.powered || before.playlistIndex < 0 ||
-                now.playlistIndex != before.playlistIndex || before.trackId <= 0 || now.trackId != before.trackId ||
-                before.time < RESUME_TOLERANCE_MS ||
-                (0!=powerOffSentAt && SystemClock.elapsedRealtime() - powerOffSentAt < POWER_OFF_STOP_MS) ||
-                now.id.equals(resumePlayer)) {
+    // shown while stopped and seeked to once the track plays (as after Power off). Only when the stop came with a
+    // new connection of the player (ReconnectStop): a Stop from a controller is left alone. Not after a Power off
+    // from here, which has its own handling (players set to stop at power off are left alone). Called with the
+    // status lock held.
+    private void checkStoppedWhilePaused(PlayerStatus status) {
+        long paused = reconnectStop.check(status, SystemClock.elapsedRealtime());
+        if (paused < 0 || (0!=powerOffSentAt && SystemClock.elapsedRealtime() - powerOffSentAt < POWER_OFF_STOP_MS) ||
+                status.id.equals(resumePlayer)) {
             return;
         }
-        Utils.debug("Stopped by LMS while paused at " + Utils.timeStr(before.time) + ", keeping that for the next play");
-        saveResumePosition(now.id, before.trackId, before.time);
+        Utils.debug("Stopped by LMS while paused at " + Utils.timeStr(paused) + " (the player reconnected), " +
+                "keeping that for the next play");
+        saveResumePosition(status.id, status.trackId, paused);
     }
 
     // Called with the status lock held.
