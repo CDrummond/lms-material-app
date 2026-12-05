@@ -108,7 +108,8 @@ public class ControlService extends MediaBrowserServiceCompat {
     private static final int PAUSE_STATUS_STALE_MS = 3000;
     private static final int POWER_OFF_STOP_MS = 15000; // a stop this soon after a Power off from here is its result
     // A car disconnect this soon after the car resume sent its play or seek: LMS may still be buffering it, and it
-    // ignores a pause then. Checked at CAR_RESUME_RACE_CHECKS_MS after the disconnect.
+    // ignores a pause then. Checked at CAR_RESUME_RACE_CHECKS_MS after the disconnect, until the player is seen paused
+    // or stopped, or playback is started from here.
     private static final int CAR_RESUME_RACE_MS = 5000;
     private static final int[] CAR_RESUME_RACE_CHECKS_MS = {2000, 5000, 10000};
     private static final int MSG_ID = 1;
@@ -278,6 +279,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private CarResume carResumeSeeking;
     private volatile long carResumeSentAt; // elapsedRealtime of the car resume's play or seek
     private volatile CarResume carResumeSentFor; // the car resume that sent a play (not set for a player already playing)
+    private volatile CarResumeRace carResumeRace; // the checks after such a disconnect, null when none are running
     private final ReconnectStop reconnectStop = new ReconnectStop(); // guarded by this
     private volatile long pauseSentAt; // elapsedRealtime of the last pause sent to LMS from here
     private volatile long powerOffSentAt; // ... and of the last Power off
@@ -1037,6 +1039,11 @@ public class ControlService extends MediaBrowserServiceCompat {
             playingSeenAt = SystemClock.elapsedRealtime();
         }
         checkStoppedWhilePaused(status);
+        CarResumeRace race = carResumeRace;
+        if (null!=race && null!=status && race.playerId.equals(status.id) && null!=status.mode &&
+                !"play".equals(status.mode)) {
+            handler.post(() -> endCarResumeRace(race, "the player is " + status.mode));
+        }
         lastStatus = status;
         checkResumePosition(status);
         handler.post(() -> {
@@ -1319,7 +1326,12 @@ public class ControlService extends MediaBrowserServiceCompat {
         }
         if (PAUSE_COMMAND == command) {
             pauseSentAt = SystemClock.elapsedRealtime();
-        } else if (POWER_OFF_COMMAND == command) {
+        } else if (PLAY_COMMAND == command || NEXT_COMMAND == command || PREV_COMMAND == command ||
+                POWER_ON_COMMAND == command || "time".equals(command[0]) ||
+                ("playlist".equals(command[0]) && "index".equals(command[1]))) {
+            endCarResumeRace(carResumeRace, "playback started from here");
+        }
+        if (POWER_OFF_COMMAND == command) {
             powerOffSentAt = SystemClock.elapsedRealtime();
         }
         rpc.sendMessage(MainActivity.activePlayer, command);
@@ -1480,6 +1492,7 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     // A new play for the active player, taken when it arrives. Main thread only.
     private PlayRequests.Request newPlayRequest() {
+        endCarResumeRace(carResumeRace, "a play arrived");
         return playRequests.next(MainActivity.activePlayer);
     }
 
@@ -1790,32 +1803,72 @@ public class ControlService extends MediaBrowserServiceCompat {
     // the track then plays on the phone's speaker (seen 2026-11-26). (A seek reaching LMS after the pause is fine: it
     // keeps a paused player paused.) The resume only plays a player that isn't playing, so pausing it puts it back
     // as it was before the resume, whatever the disconnect does; the saved state is kept for the next drive. Check a
-    // few times, as a pause sent while it still buffers is ignored too. Main thread.
+    // few times, as a pause sent while it still buffers is ignored too, but only while the resume's play is still
+    // going on: once the player is seen paused or stopped (the disconnect's pause, ours, or someone's Stop), a later
+    // play is someone else's, and a play (or seek, skip, Power on) from here is the user's. Main thread.
     private void checkCarResumeRace() {
         if (!carResumeSentJustNow()) {
             return;
         }
-        String playerId = carResumeSentFor.player;
+        CarResumeRace race = new CarResumeRace(carResumeSentFor.player);
         long since = SystemClock.elapsedRealtime() - carResumeSentAt;
         carResumeSentFor = null;
+        carResumeRace = race;
         Utils.debug("Car disconnected " + since + " ms after the resume's command, checking it didn't play again");
         for (int delay : CAR_RESUME_RACE_CHECKS_MS) {
             handler.postDelayed(() -> {
+                if (race!=carResumeRace) {
+                    return;
+                }
                 if (carConnected) {
-                    return; // back in the car: playing is fine
+                    endCarResumeRace(race, "the car is connected again"); // playing is fine
+                    return;
                 }
                 if (null==rpc) {
                     rpc = new JsonRpc(getApplicationContext());
                 }
-                rpc.sendMessage(playerId, new String[]{"mode", "?"}, response -> {
+                rpc.sendMessage(race.playerId, new String[]{"mode", "?"}, response -> {
                     JSONObject result = null==response ? null : response.optJSONObject("result");
-                    if (null!=result && "play".equals(result.optString("_mode")) && !carConnected) {
-                        Utils.debug("Playing after the car disconnected right after the resume, pausing " + playerId);
-                        pauseSentAt = SystemClock.elapsedRealtime();
-                        rpc.sendMessage(playerId, PAUSE_COMMAND);
+                    String mode = null==result ? null : result.optString("_mode", null);
+                    if (null==mode) {
+                        return;
                     }
+                    handler.post(() -> {
+                        if (race!=carResumeRace) {
+                            return;
+                        }
+                        if (!"play".equals(mode)) {
+                            endCarResumeRace(race, "the player is " + mode);
+                        } else if (!carConnected) {
+                            Utils.debug("Playing after the car disconnected right after the resume, pausing " + race.playerId);
+                            pauseSentAt = SystemClock.elapsedRealtime();
+                            rpc.sendMessage(race.playerId, PAUSE_COMMAND);
+                        }
+                    });
                 });
             }, delay);
+        }
+        // Over once the last check had time for its answer.
+        handler.postDelayed(() -> endCarResumeRace(race, null),
+                CAR_RESUME_RACE_CHECKS_MS[CAR_RESUME_RACE_CHECKS_MS.length - 1] + 10000);
+    }
+
+    private static final class CarResumeRace {
+        final String playerId;
+
+        CarResumeRace(String playerId) {
+            this.playerId = playerId;
+        }
+    }
+
+    // Stops the checks of checkCarResumeRace (reason null: they're over). Main thread.
+    private void endCarResumeRace(CarResumeRace race, String reason) {
+        if (null==race || race!=carResumeRace) {
+            return;
+        }
+        carResumeRace = null;
+        if (null!=reason) {
+            Utils.debug("Not checking the resume's play any more: " + reason);
         }
     }
 
