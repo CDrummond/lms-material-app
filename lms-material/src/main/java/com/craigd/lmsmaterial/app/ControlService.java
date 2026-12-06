@@ -227,28 +227,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private final Runnable resumeCheck = () -> requestActiveStatus("resumed");
     private final Runnable staleTimeCheck = () -> requestActiveStatus("position at the end of the track");
     private final Runnable trackEndCheck = () -> requestActiveStatus("track should have ended");
-    // While the car is connected the status is read whenever none has arrived for this long, so Now Playing can't
-    // stay wrong for longer whatever happens to the CometD subscription (CometClient also reconnects when a read
-    // shows a change no push brought).
-    private static final long CAR_STATUS_MAX_AGE_MS = 15000;
-    private static final long CAR_STATUS_POLL_MS = 5000;
-    private volatile long lastStatusAt;
-    private final Runnable carStatusPoll = new Runnable() {
-        @Override
-        public void run() {
-            handler.removeCallbacks(this);
-            if (!carConnected) {
-                return;
-            }
-            if (SystemClock.elapsedRealtime() - lastStatusAt >= CAR_STATUS_MAX_AGE_MS) {
-                lastStatusAt = SystemClock.elapsedRealtime(); // one read per period, even if it gets no answer
-                if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
-                    cometClient.getPlayerStatus(MainActivity.activePlayer);
-                }
-            }
-            handler.postDelayed(this, CAR_STATUS_POLL_MS);
-        }
-    };
+    private final AndroidAutoRefresh androidAutoRefresh;
     // With the car connected: a player stuck at the end of a track (see StuckTrack) is moved on to the next track,
     // what the driver had to do by hand.
     private final StuckTrack stuckTrack = new StuckTrack();
@@ -279,10 +258,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     private boolean carConnected;
     private boolean carStateConnected; // last state read from Android Auto's car connection provider
     private boolean carStateKnown; // that provider has been read
-    // While the car is connected: has the Rediscover Releases plugin changed its list (rebuilt, or albums played in
-    // full removed)? Then Android Auto reloads it. The plugin cleans up a few minutes after a listed album is played.
-    private static final long REDISCOVER_CHECK_MS = 10 * 60 * 1000L;
-    private final Runnable rediscoverCheck = this::checkRediscover;
     private final Runnable commandStatusRefresh = () -> {
         if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
             cometClient.getPlayerStatus(MainActivity.activePlayer);
@@ -403,6 +378,26 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     public ControlService() {
         handler = new Handler(Looper.getMainLooper());
+        androidAutoRefresh = new AndroidAutoRefresh(handler, new AndroidAutoRefresh.Host() {
+            @Override public boolean carConnected() {
+                return carConnected;
+            }
+            @Override public void refreshStatus() {
+                if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
+                    cometClient.getPlayerStatus(MainActivity.activePlayer);
+                }
+            }
+            @Override public void refreshRediscover() {
+                getBrowseExecutor().execute(() -> {
+                    if (getBrowseHelper().rediscoverChanged()) {
+                        handler.post(() -> {
+                            notifyChildrenChanged(LmsBrowseHelper.ALBUMS_REDISCOVER_ID);
+                            notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID);
+                        });
+                    }
+                });
+            }
+        });
         carResumeGuard = new AndroidAutoResumeGuard(handler, new AndroidAutoResumeGuard.Host() {
             @Override public boolean carConnected() {
                 return carConnected;
@@ -990,7 +985,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     }
 
     public synchronized void updatePlayerStatus(PlayerStatus status) {
-        lastStatusAt = SystemClock.elapsedRealtime();
+        androidAutoRefresh.statusReceived();
         if (null!=cometClient && cometClient.isConnected() && null!=status && (null==lastStatus || (status.id.equals(lastStatus.id) && !lastStatus.isPlaying && status.isPlaying))) {
             cometClient.getPlayerStatus(status.id);
         }
@@ -2161,22 +2156,6 @@ public class ControlService extends MediaBrowserServiceCompat {
         }
     }
 
-    private void checkRediscover() {
-        handler.removeCallbacks(rediscoverCheck);
-        if (!carConnected) {
-            return;
-        }
-        handler.postDelayed(rediscoverCheck, REDISCOVER_CHECK_MS);
-        getBrowseExecutor().execute(() -> {
-            if (getBrowseHelper().rediscoverChanged()) {
-                handler.post(() -> {
-                    notifyChildrenChanged(LmsBrowseHelper.ALBUMS_REDISCOVER_ID);
-                    notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID); // an emptied list hides the entry
-                });
-            }
-        });
-    }
-
     /**
      * Android Auto connected: check the selected library, start the player app (if set to auto start), and
      * control it if it is the default player or nothing else is connected. With "Only control default", the
@@ -2186,7 +2165,7 @@ public class ControlService extends MediaBrowserServiceCompat {
         if (!carConnected) {
             carConnected = true;
             updateMediaSession(); // hides Quit
-            handler.post(carStatusPoll);
+            androidAutoRefresh.startStatus();
         }
         long now = SystemClock.elapsedRealtime();
         if (0!=lastAutoConnect && now - lastAutoConnect < AUTO_CONNECT_DEBOUNCE_MS) {
@@ -2196,8 +2175,7 @@ public class ControlService extends MediaBrowserServiceCompat {
         Utils.debug("Android Auto connected");
         loadCarResume();
         getBrowseHelper().prefetchDailyLists();
-        handler.removeCallbacks(rediscoverCheck);
-        handler.postDelayed(rediscoverCheck, REDISCOVER_CHECK_MS);
+        androidAutoRefresh.scheduleRediscover();
         // Queued before Android Auto's first loadChildren, so the root and its lists use a valid selection.
         getBrowseExecutor().execute(() -> {
             if (getBrowseHelper().ensureLibrarySelected()) {
@@ -2241,24 +2219,15 @@ public class ControlService extends MediaBrowserServiceCompat {
                 ? PlayerAvailability.findConnectedLocalPlayer(players, MainActivity.getLocalIpAddresses(),
                         prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null), hasPlayerApp())
                 : null;
-        boolean activeIsDefault = null!=active && null!=defaultPlayer && PlayerAvailability.isAllowed(defaultPlayer, active.id, active.name);
-
-        if (null!=local) {
-            boolean localIsDefault = null!=defaultPlayer && PlayerAvailability.isAllowed(defaultPlayer, local.id, local.name);
-            PlayerAvailability.Player use = localIsDefault || null==active || local.id.equals(active.id) ? local : active;
-            useAutoPlayer(use, use==local);
-            return;
-        }
-        if (autoPlayerStarted && !activeIsDefault && SystemClock.elapsedRealtime() < autoPlayerDeadline) {
+        AndroidAutoPlayerSelection.Result selected = AndroidAutoPlayerSelection.choose(players, active, local,
+                defaultPlayer, autoPlayerStarted, SystemClock.elapsedRealtime() < autoPlayerDeadline);
+        if (selected.wait) {
             // Give the player app a few seconds to start and register with LMS.
             handler.postDelayed(autoPlayerCheck, PLAYER_AVAILABILITY_RETRY_MS);
             return;
         }
-        if (null==active && null!=defaultPlayer && null!=players) {
-            active = PlayerAvailability.findConnectedAllowedPlayer(players, defaultPlayer);
-        }
-        if (null!=active) {
-            useAutoPlayer(active, false);
+        if (null!=selected.player) {
+            useAutoPlayer(selected.player, selected.switchOn);
         } else {
             Utils.debug("No connected player for Android Auto");
             startPlayerAvailabilityCheck();
