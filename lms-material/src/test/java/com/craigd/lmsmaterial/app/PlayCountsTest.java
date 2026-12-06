@@ -1,3 +1,5 @@
+// Android Auto contributors: arigit and chrober.
+
 package com.craigd.lmsmaterial.app;
 
 import org.json.JSONArray;
