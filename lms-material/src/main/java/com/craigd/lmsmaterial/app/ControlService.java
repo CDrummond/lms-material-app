@@ -64,7 +64,6 @@ import com.craigd.lmsmaterial.app.cometd.CometClient;
 import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
 
 import org.eclipse.jetty.util.B64Code;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -1846,48 +1845,14 @@ public class ControlService extends MediaBrowserServiceCompat {
     // Called on the browse executor.
     // sinceUserPause: ms since the user paused it through this app (see pausedHereAt), -1 if not.
     private CarResume fetchCarState(String playerId, PlayerStatus status, long sincePlaying, long sinceUserPause) {
-        try {
-            if (null==rpc) {
-                rpc = new JsonRpc(getApplicationContext());
-            }
-            JSONObject response = rpc.sendMessageSync(playerId, new String[]{"status", "-", "1", "tags:"}, 3000);
-            JSONObject result = null==response ? null : response.optJSONObject("result");
-            JSONArray loop = null==result ? null : result.optJSONArray("playlist_loop");
-            JSONObject track = null==loop ? null : loop.optJSONObject(0);
-            if (null!=result) {
-                String mode = result.optString("mode");
-                if (!CarResume.wasPlaying(mode, sinceUserPause >= 0)) {
-                    Utils.debug("Not playing (" + mode + ", paused by the user " + (sinceUserPause / 1000) + " s ago)");
-                    return null;
-                }
-                if ("pause".equals(mode) && null!=status && playerId.equals(status.id) && status.isPlaying) {
-                    // The pause was never pushed to us: when did it stop, from how far it played on?
-                    long estimate = CarResume.sincePlayedOn(SystemClock.elapsedRealtime() - status.timestamp,
-                            status.playlistIndex, status.time, status.duration,
-                            result.optInt("playlist_cur_index", -1), (long) (result.optDouble("time", 0) * 1000.0));
-                    Utils.debug("Pause not seen, last played " + (estimate / 1000) + " s ago (" +
-                            (sincePlaying < 0 ? "-" : (sincePlaying / 1000) + " s") + " since the last status)");
-                    sincePlaying = estimate;
-                }
-                if (!CarResume.wasPlaying(mode, sincePlaying)) {
-                    Utils.debug("Not playing (" + mode + ", last played " + (sincePlaying < 0 ? "-" : (sincePlaying / 1000) + " s") + " ago)");
-                    return null;
-                }
-                if (null!=track && track.optLong("id", 0) > 0) {
-                    return new CarResume(playerId, track.optLong("id", 0), result.optInt("playlist_cur_index", 0),
-                            (long) (result.optDouble("time", 0) * 1000.0));
-                }
-            }
-        } catch (Exception e) {
-            Utils.debug("Failed to read the status: " + e.getMessage());
+        return AndroidAutoCarState.read(playerId, status, sincePlaying, sinceUserPause, () -> fetchCarStatus(playerId));
+    }
+
+    private JSONObject fetchCarStatus(String playerId) throws Exception {
+        if (null==rpc) {
+            rpc = new JsonRpc(getApplicationContext());
         }
-        if (null==status || !playerId.equals(status.id) || status.trackId <= 0 || status.playlistIndex < 0 ||
-                !CarResume.wasPlaying(status.isPlaying ? "play" : status.mode, sinceUserPause >= 0) ||
-                !CarResume.wasPlaying(status.isPlaying ? "play" : status.mode, sincePlaying)) {
-            return null;
-        }
-        return new CarResume(playerId, status.trackId, status.playlistIndex, status.isPlaying
-                ? status.time + SystemClock.elapsedRealtime() - status.timestamp : status.time);
+        return rpc.sendMessageSync(playerId, new String[]{"status", "-", "1", "tags:"}, 3000);
     }
 
     // The car connected: load the state saved at the last disconnect, to be played once the player is on.
@@ -1944,35 +1909,8 @@ public class ControlService extends MediaBrowserServiceCompat {
         }
         carResumeChecking = true;
         getBrowseExecutor().execute(() -> {
-            boolean ok = false;
-            boolean playing = false;
-            int current = -1;
-            long currentTrack = 0;
-            long time = 0;
-            try {
-                if (null==rpc) {
-                    rpc = new JsonRpc(getApplicationContext());
-                }
-                JSONObject response = rpc.sendMessageSync(resume.player, new String[]{"status", "-", "1", "tags:"}, 3000);
-                JSONObject result = null==response ? null : response.optJSONObject("result");
-                if (null!=result) {
-                    ok = true;
-                    playing = "play".equals(result.optString("mode"));
-                    current = result.optInt("playlist_cur_index", -1);
-                    time = "stop".equals(result.optString("mode")) ? 0 : (long) (result.optDouble("time", 0) * 1000.0);
-                    JSONArray loop = result.optJSONArray("playlist_loop");
-                    JSONObject track = null==loop ? null : loop.optJSONObject(0);
-                    currentTrack = null==track ? 0 : track.optLong("id", 0);
-                }
-            } catch (Exception e) {
-                Utils.debug("Failed to read the status: " + e.getMessage());
-            }
-            boolean read = ok;
-            boolean isPlaying = playing;
-            int currentIndex = current;
-            long trackId = currentTrack;
-            long position = time;
-            handler.post(() -> carResumeChecked(resume, read, isPlaying, currentIndex, trackId, position));
+            AndroidAutoCarState.Snapshot state = AndroidAutoCarState.snapshot(() -> fetchCarStatus(resume.player));
+            handler.post(() -> carResumeChecked(resume, state.ok, state.playing, state.index, state.trackId, state.time));
         });
     }
 
