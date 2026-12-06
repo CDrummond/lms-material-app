@@ -265,13 +265,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private Boolean ratingsSupported = null; // null until checked whether Ratings Light is installed
     private long lastRateTap = 0;
     private boolean checkingRatingsSupport = false;
-    // Play queue currently published to the media session (a window of the LMS playlist)
-    private String queuePlayer = null;
-    private double queueTimestamp = -1;
-    private int queueStart = -1;
-    private int queueTotal = 0;
-    private String queueTitle; // last title set on the media session
-    private boolean queueLoading = false;
+    private final AndroidAutoQueueController androidAutoQueue;
     private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (sharedPreferences, key) -> {
         if (AutoTabOrder.PREF_KEY.equals(key)) {
             notifyChildrenChanged(LmsBrowseHelper.ROOT_ID);
@@ -377,6 +371,18 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     public ControlService() {
         handler = new Handler(Looper.getMainLooper());
+        androidAutoQueue = new AndroidAutoQueueController(this, handler, new AndroidAutoQueueController.Host() {
+            @Override public PlayerStatus status() { return lastStatus; }
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public MediaSessionCompat session() { return mediaSession; }
+            @Override public void execute(Runnable job) { getBrowseExecutor().execute(job); }
+            @Override public void load(AndroidAutoQueue.Result result, String player, int current) throws Exception {
+                if (null==rpc) {
+                    rpc = new JsonRpc(getApplicationContext());
+                }
+                AndroidAutoQueue.load(result, getApplicationContext(), rpc, player, current);
+            }
+        });
         androidAutoRefresh = new AndroidAutoRefresh(handler, new AndroidAutoRefresh.Host() {
             @Override public boolean carConnected() {
                 return carConnected;
@@ -879,81 +885,6 @@ public class ControlService extends MediaBrowserServiceCompat {
         });
     }
 
-    private void clearQueue() {
-        if (null!=queuePlayer && null!=mediaSession) {
-            mediaSession.setQueue(null);
-        }
-        queuePlayer = null;
-        queueTimestamp = -1;
-        queueStart = -1;
-        queueTotal = 0;
-        queueTitle = null;
-    }
-
-    // "Queue · 12 of 87": Android Auto shows the queue title above the list as one line of text. Only set when
-    // it changes, like the rest of the session.
-    private void updateQueueTitle() {
-        if (null==mediaSession) {
-            return;
-        }
-        String title = null!=lastStatus && lastStatus.id.equals(queuePlayer) && lastStatus.playlistIndex >= 0 &&
-                queueTotal > 0
-                ? getString(R.string.queue_position, lastStatus.playlistIndex + 1, queueTotal)
-                : getString(R.string.queue);
-        if (!title.equals(queueTitle)) {
-            queueTitle = title;
-            mediaSession.setQueueTitle(title);
-        }
-    }
-
-    // Reload the queue when the player or playlist changes, or the current track leaves the shown window.
-    private void updateQueue() {
-        final String player = lastStatus.id;
-        final int current = lastStatus.playlistIndex;
-        final double timestamp = lastStatus.playlistTimestamp;
-        if (current < 0) {
-            clearQueue();
-            return;
-        }
-        if (queueLoading || (player.equals(queuePlayer) && timestamp == queueTimestamp &&
-                PlayQueue.windowStart(current, queueTotal) == queueStart)) {
-            return;
-        }
-        queueLoading = true;
-        Utils.debug("Loading the play queue (" + player + ", index " + current + ")");
-        final int start = PlayQueue.windowStart(current, player.equals(queuePlayer) && timestamp == queueTimestamp ? queueTotal : Integer.MAX_VALUE);
-        getBrowseExecutor().execute(() -> {
-            AndroidAutoQueue.Result loaded = new AndroidAutoQueue.Result(null, 0, start);
-            try {
-                if (null==rpc) {
-                    rpc = new JsonRpc(getApplicationContext());
-                }
-                AndroidAutoQueue.load(loaded, getApplicationContext(), rpc, player, current);
-            } catch (Exception e) {
-                Utils.debug("Failed to load play queue: " + e.getMessage());
-            }
-            final List<MediaSessionCompat.QueueItem> queue = loaded.items;
-            final int queueSize = loaded.total;
-            final int queueFrom = loaded.start;
-            handler.post(() -> {
-                queueLoading = false;
-                if (null==mediaSession || null==queue || !player.equals(MainActivity.activePlayer)) {
-                    return;
-                }
-                mediaSession.setQueue(queue);
-                queuePlayer = player;
-                queueTimestamp = timestamp;
-                queueStart = queueFrom;
-                queueTotal = queueSize;
-                updateQueueTitle();
-                // Status may have moved on while loading (e.g. next track) - re-check.
-                if (null!=lastStatus && lastStatus.id.equals(player)) {
-                    updateQueue();
-                }
-            });
-        });
-    }
-
     private void setRating(int stars) {
         if (!canRate() || stars < 0 || stars > Ratings.MAX_STARS) {
             return;
@@ -1036,7 +967,7 @@ public class ControlService extends MediaBrowserServiceCompat {
                     .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, getFallback())
                     .putBitmap(MediaMetadataCompat.METADATA_KEY_ART, getFallback())
                     .build());
-            clearQueue();
+            androidAutoQueue.clear();
             return;
         }
         int state = "play".equals(lastStatus.mode) ? PlaybackStateCompat.STATE_PLAYING :
@@ -1061,8 +992,8 @@ public class ControlService extends MediaBrowserServiceCompat {
                     .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, lastStatus.title);
         }
         checkRatingsSupport();
-        updateQueue();
-        updateQueueTitle();
+        androidAutoQueue.update();
+        androidAutoQueue.updateTitle();
         // No star text here: Android Auto shows the same subtitle in Now Playing and the split-screen
         // card, so the rating is shown only by the rating button's icon.
         String artist = lastStatus.artist;
