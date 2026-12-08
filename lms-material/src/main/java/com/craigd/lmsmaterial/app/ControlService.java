@@ -170,6 +170,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private final Messenger messenger = new Messenger(new IncomingHandler(this));
     private boolean foregroundRefused;
     private LmsBrowseHelper browseHelper;
+    private final AndroidAutoBrowseCommands browseCommands;
     private ExecutorService browseExecutor;
     private AndroidAutoConnection androidAutoConnection;
     private String currentCoverUrl;
@@ -359,6 +360,22 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     public ControlService() {
         handler = new Handler(Looper.getMainLooper());
+        browseCommands = new AndroidAutoBrowseCommands(handler, new AndroidAutoBrowseCommands.Host() {
+            @Override public LmsBrowseHelper browse() { return getBrowseHelper(); }
+            @Override public void execute(Runnable task) { getBrowseExecutor().execute(task); }
+            @Override public void selectionChanged(boolean player) { ControlService.this.selectionChanged(player); }
+            @Override public void clearResume(String reason) { carResumeController.clear(reason); }
+            @Override public PlayRequests.Request newPlayRequest() { return ControlService.this.newPlayRequest(); }
+            @Override public boolean playWanted(PlayRequests.Request request) {
+                return playRequests.isWanted(request, MainActivity.activePlayer);
+            }
+            @Override public void switchOnForPlay(PlayRequests.Request request, Runnable task) {
+                ControlService.this.switchOnForPlay(request, task);
+            }
+            @Override public void playbackRequested() { ControlService.this.playbackRequested(); }
+            @Override public void refreshStatus() { commandStatusRefresh.run(); }
+            @Override public void playDefault() { playOnPlayer(() -> sendCommand(PLAY_COMMAND)); }
+        });
         androidAutoPlayerStartup = new AndroidAutoPlayerStartup(handler, new AndroidAutoPlayerStartup.Host() {
             @Override public void execute(Runnable job) { getBrowseExecutor().execute(job); }
             @Override public List<PlayerAvailability.Player> fetchPlayers() { return ControlService.this.fetchPlayers(); }
@@ -708,73 +725,12 @@ public class ControlService extends MediaBrowserServiceCompat {
 
                 @Override
                 public void onPlayFromMediaId(String mediaId, Bundle extras) {
-                    Utils.debug("playFromMediaId: " + mediaId);
-                    if (mediaId.startsWith("player/") || mediaId.startsWith("library/")) {
-                        // A tapped player or library entry: select it, nothing is played.
-                        boolean player = mediaId.startsWith("player/");
-                        getBrowseExecutor().execute(() -> {
-                            if (getBrowseHelper().selectMediaId(mediaId)) {
-                                handler.post(() -> selectionChanged(player));
-                            }
-                        });
-                        return;
-                    }
-                    if (LmsBrowseHelper.isQueueAdd(mediaId)) {
-                        // Adding counts as playing (with "Only control default" the player is switched on, or
-                        // its app started, first), as adding to an empty queue starts playback.
-                        PlayRequests.Request request = newPlayRequest();
-                        // Checked on the main thread, then added on the browse executor (it reads the queue first).
-                        getBrowseExecutor().execute(() -> switchOnForPlay(request, () -> getBrowseExecutor().execute(() -> {
-                            if (playRequests.isWanted(request, MainActivity.activePlayer)) {
-                                handler.post(getBrowseHelper().addToQueue(mediaId)
-                                        ? ControlService.this::playbackRequested : commandStatusRefresh);
-                            }
-                        })));
-                        return;
-                    }
-                    carResumeController.clear("played from browse");
-                    PlayRequests.Request request = newPlayRequest();
-                    if (LmsBrowseHelper.isCopyQueue(mediaId)) {
-                        // Checked on the main thread, then copied on the browse executor (many requests, each
-                        // waited for), checked again there: a Pause before the queue is replaced leaves it as it
-                        // was, one while it is being replaced keeps the copy but doesn't play it.
-                        getBrowseExecutor().execute(() -> switchOnForPlay(request, () -> getBrowseExecutor().execute(() -> {
-                            if (QueueCopy.Result.NOT_COPIED!=getBrowseHelper().copyQueue(mediaId,
-                                    () -> playRequests.isWanted(request, MainActivity.activePlayer))) {
-                                handler.post(ControlService.this::playbackRequested);
-                            }
-                        })));
-                        return;
-                    }
-                    getBrowseExecutor().execute(() -> switchOnForPlay(request, () -> {
-                        if (getBrowseHelper().playMediaId(mediaId)) {
-                            playbackRequested();
-                        }
-                    }));
+                    browseCommands.playMediaId(mediaId);
                 }
 
                 @Override
                 public void onPlayFromSearch(String query, Bundle extras) {
-                    Utils.debug("playFromSearch: " + query);
-                    if (Utils.isEmpty(query)) {
-                        playOnPlayer(() -> sendCommand(PLAY_COMMAND));
-                        return;
-                    }
-                    carResumeController.clear("played from search");
-                    PlayRequests.Request request = newPlayRequest();
-                    getBrowseExecutor().execute(() -> {
-                        // Searched first: a Pause during a slow search still stops the play.
-                        List<MediaBrowserCompat.MediaItem> results = getBrowseHelper().search(query);
-                        switchOnForPlay(request, () -> {
-                            for (MediaBrowserCompat.MediaItem item : results) {
-                                if (item.isPlayable() && getBrowseHelper().playMediaId(item.getMediaId())) {
-                                    playbackRequested();
-                                    return;
-                                }
-                            }
-                            Utils.debug("No playable search result for: " + query);
-                        });
-                    });
+                    browseCommands.playSearch(query);
                 }
 
                 @Override
