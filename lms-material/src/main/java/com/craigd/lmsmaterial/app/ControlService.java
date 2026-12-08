@@ -113,9 +113,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     private static final int PLAYER_AVAILABILITY_TIMEOUT_MS = 15000;
     private static final int RESTRICTED_PLAYER_RETRY_MS = 5000;
     private static final String ANDROID_AUTO_PKG = "com.google.android.projection.gearhead";
-    // With "Ignore the car's play on connect", a play from Android Auto this soon after the car connects is dropped
-    // (seen 2-13 s after the connect, with Android Auto's "Start music automatically" off).
-    private static final long CONNECT_PLAY_IGNORE_MS = 15000;
     // On car connect, restart the player app if the default player is not connected after this long...
     private static final int PLAYER_RESTART_MS = 10000;
     // ...but only this many times.
@@ -194,11 +191,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     // The player ID this service last saved as selected: the prefs listener's activePlayerChanged() is for
     // selections made elsewhere, and would cancel the start or play this selection is part of. Main thread only.
     private String selectedHere;
-    // The last media key (ACTION_DOWN) and when it arrived. On Android 8.1+ the framework calls onPlay/onPause only
-    // after onMediaButtonEvent has returned, so a callback tells a key from a tap on the screen by its time.
-    private volatile long mediaKeyAt;
-    private volatile int mediaKeyCode;
-    private static final long MEDIA_KEY_DISPATCH_MS = 1000;
     // A pause sent through this app's media session (Android Auto's screen, a media key, the notification), and
     // whether it came as a media key; cleared once the player plays again. Tells a pause by the user from the car's
     // own pause at switch-off (a media key just before the disconnect, or the player app losing audio focus).
@@ -552,25 +544,11 @@ public class ControlService extends MediaBrowserServiceCompat {
      */
     private boolean isConnectAutoPlay() {
         if (!prefs.getBoolean(SettingsActivity.IGNORE_CONNECT_PLAY_PREF_KEY, false) ||
-                0==carSession.lastConnectAt() || SystemClock.elapsedRealtime() - carSession.lastConnectAt() > CONNECT_PLAY_IGNORE_MS) {
+                !carSession.isWithinConnectPlayWindow(SystemClock.elapsedRealtime())) {
             return false;
         }
         androidx.media.MediaSessionManager.RemoteUserInfo info = controllerInfo();
         return null!=info && ANDROID_AUTO_PKG.equals(info.getPackageName());
-    }
-
-    // Whether the callback being run was dispatched from one of these media keys (consumes the key).
-    private boolean fromMediaKey(int... codes) {
-        if (SystemClock.elapsedRealtime() - mediaKeyAt > MEDIA_KEY_DISPATCH_MS) {
-            return false;
-        }
-        for (int code : codes) {
-            if (code == mediaKeyCode) {
-                mediaKeyAt = 0;
-                return true;
-            }
-        }
-        return false;
     }
 
     private synchronized MediaSessionCompat.Callback getMediaSessionCallback() {
@@ -589,16 +567,15 @@ public class ControlService extends MediaBrowserServiceCompat {
                                 Integer.toHexString(event.getSource()) + ", from " + controllerName());
                     }
                     if (null!=event && KeyEvent.ACTION_DOWN==event.getAction()) {
-                        mediaKeyCode = event.getKeyCode();
-                        mediaKeyAt = SystemClock.elapsedRealtime();
+                        carSession.recordMediaKey(event.getKeyCode(), SystemClock.elapsedRealtime());
                     }
                     return super.onMediaButtonEvent(mediaButtonEvent);
                 }
 
                 @Override
                 public void onPlay() {
-                    boolean key = fromMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                            KeyEvent.KEYCODE_HEADSETHOOK);
+                    boolean key = carSession.consumeMediaKey(SystemClock.elapsedRealtime(), KeyEvent.KEYCODE_MEDIA_PLAY,
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK);
                     Utils.debug("from " + controllerName() + (key ? " (media key)" : ""));
                     if (key && isConnectAutoPlay()) {
                         Utils.debug("Ignoring play on car connect");
@@ -615,8 +592,8 @@ public class ControlService extends MediaBrowserServiceCompat {
 
                 @Override
                 public void onPause() {
-                    boolean key = fromMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                            KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_STOP);
+                    boolean key = carSession.consumeMediaKey(SystemClock.elapsedRealtime(), KeyEvent.KEYCODE_MEDIA_PAUSE,
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_STOP);
                     Utils.debug("from " + controllerName() + (key ? " (media key)" : ""));
                     // Keep the first pause until the player plays again: the car's own pause at switch-off must
                     // not replace the user's earlier one.

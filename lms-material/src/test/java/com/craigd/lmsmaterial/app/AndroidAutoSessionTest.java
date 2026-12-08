@@ -32,7 +32,7 @@ public class AndroidAutoSessionTest {
         assertFalse(session.startIfDue(2000));
         assertTrue(session.startIfDue(31000));
         session.disconnected();
-        assertEquals(0, session.lastConnectAt());
+        assertFalse(session.isWithinConnectPlayWindow(32000));
         assertTrue(session.markConnected());
         assertTrue(session.startIfDue(32000));
     }
@@ -42,5 +42,31 @@ public class AndroidAutoSessionTest {
         assertEquals(AndroidAutoSession.Event.CONNECTED, session.providerState(true));
         assertTrue(session.markConnected());
         assertTrue(session.startIfDue(1000));
+    }
+
+    @Test public void mediaKeyIsConsumedOnlyOnceWithinDispatchWindow() {
+        AndroidAutoSession session = new AndroidAutoSession();
+        session.recordMediaKey(126, 10000);
+        assertTrue(session.consumeMediaKey(11000, 126));
+        assertFalse(session.consumeMediaKey(11001, 126));
+    }
+
+    @Test public void mismatchedKeyIsNotConsumedAndOldKeyExpires() {
+        AndroidAutoSession session = new AndroidAutoSession();
+        session.recordMediaKey(126, 10000);
+        assertFalse(session.consumeMediaKey(10500, 127));
+        assertTrue(session.consumeMediaKey(10500, 126));
+        session.recordMediaKey(126, 20000);
+        assertFalse(session.consumeMediaKey(21001, 126));
+    }
+
+    @Test public void connectPlayWindowExpiresAndResetsOnDisconnect() {
+        AndroidAutoSession session = new AndroidAutoSession();
+        assertFalse(session.isWithinConnectPlayWindow(1000));
+        session.markConnected(); session.startIfDue(1000);
+        assertTrue(session.isWithinConnectPlayWindow(16000));
+        assertFalse(session.isWithinConnectPlayWindow(16001));
+        session.disconnected();
+        assertFalse(session.isWithinConnectPlayWindow(2000));
     }
 }
