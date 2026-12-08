@@ -1,0 +1,98 @@
+// Android Auto contributors: arigit and chrober.
+package com.craigd.lmsmaterial.app;
+
+import static org.junit.Assert.*;
+import static org.robolectric.Shadows.shadowOf;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
+import org.json.JSONObject;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.LooperMode;
+import java.util.ArrayDeque;
+
+@RunWith(RobolectricTestRunner.class)
+@LooperMode(LooperMode.Mode.PAUSED)
+public class AndroidAutoResumeControllerTest {
+    private static class Host implements AndroidAutoResumeController.Host {
+        final SharedPreferences prefs = RuntimeEnvironment.getApplication().getSharedPreferences("resume-test", Context.MODE_PRIVATE);
+        final ArrayDeque<Runnable> jobs = new ArrayDeque<>();
+        final PlayerStatus status = new PlayerStatus();
+        boolean connected = true;
+        boolean projectionConfirmed = true;
+        boolean statusUnavailable;
+        int cancelled, resumed, played;
+        Host() { prefs.edit().clear().putBoolean(SettingsActivity.RESUME_ON_CONNECT_PREF_KEY, true)
+                .putString("auto_resume_state", "phone|42|3|65000").commit();
+            status.id = "phone"; status.powered = true; status.playlistIndex = 3; }
+        public SharedPreferences preferences() { return prefs; }
+        public boolean carConnected() { return connected; }
+        public boolean carStateKnown() { return true; }
+        public boolean carStateConnected() { return projectionConfirmed; }
+        public PlayerStatus lastStatus() { return status; }
+        public String activePlayer() { return "phone"; }
+        public int cancelCount() { return cancelled; }
+        public void execute(Runnable job) { jobs.add(job); }
+        public JSONObject readStatus(String player) throws Exception {
+            return statusUnavailable ? null : new JSONObject("{\"result\":{\"mode\":\"stop\",\"playlist_cur_index\":3,\"playlist_loop\":[{\"id\":42}]}}");
+        }
+        public void resume(CarResume state, boolean playing) { resumed++; }
+        public void playCurrent() { played++; }
+        void next() { jobs.remove().run(); shadowOf(Looper.getMainLooper()).idle(); }
+    }
+
+    @Test public void disconnectedDuringStatusReadKeepsSavedState() {
+        Host host = new Host();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next();
+        host.connected = false; host.next();
+        assertEquals(0, host.resumed);
+        assertEquals("phone|42|3|65000", host.prefs.getString("auto_resume_state", null));
+    }
+
+    @Test public void pauseDuringStatusReadCancelsResume() {
+        Host host = new Host();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next();
+        host.cancelled++; host.next();
+        assertEquals(0, host.resumed);
+        assertFalse(host.prefs.contains("auto_resume_state"));
+    }
+
+    @Test public void unchangedTrackResumesOnceAndClearsSavedState() {
+        Host host = new Host();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next(); host.next();
+        assertEquals(1, host.resumed);
+        assertFalse(host.prefs.contains("auto_resume_state"));
+    }
+
+    @Test public void waitsForConfirmedCarConnection() {
+        Host host = new Host();
+        host.projectionConfirmed = false;
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next();
+        assertTrue(host.jobs.isEmpty());
+        host.projectionConfirmed = true;
+        controller.status(host.status);
+        host.next();
+        assertEquals(1, host.resumed);
+    }
+
+    @Test public void manualPlayDuringFailedStatusReadStillPlays() {
+        Host host = new Host();
+        host.statusUnavailable = true;
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next();
+        controller.check(true);
+        host.next();
+        assertEquals(0, host.resumed);
+        assertEquals(1, host.played);
+        assertTrue(host.prefs.contains("auto_resume_state"));
+    }
+}
