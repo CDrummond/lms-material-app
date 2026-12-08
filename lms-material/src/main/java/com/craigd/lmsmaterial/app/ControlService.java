@@ -207,24 +207,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private String pausedHerePlayer;
     // A media key pause this long before the disconnect was the user's (the car's comes ~0.1 s before it).
     private static final long KEY_PAUSE_BEFORE_DISCONNECT_MS = 5000;
-    // Status re-reads that don't rely on CometD pushes. Right after a resume LMS reports a position extrapolated
-    // over the pause (from the player's last status before it), up to the end of the track, and doesn't always
-    // push the correction; and a track change push can be missed. So: re-read after a resume, while the position
-    // is at the end of the track, and a few seconds after the track should have ended.
-    private static final long[] RESUME_RECHECK_MS = {1500, 4000};
-    private static final long STALE_TIME_RECHECK_MS = 1500;
-    private static final int STALE_TIME_MAX_CHECKS = 5;
-    private static final long TRACK_END_RECHECK_MS = 3000;
-    private int staleTimeChecks;
-    private String playingStatusPlayer; // the player whose last status said playing (main thread)
-    private final Runnable resumeCheck = () -> requestActiveStatus("resumed");
-    private final Runnable staleTimeCheck = () -> requestActiveStatus("position at the end of the track");
-    private final Runnable trackEndCheck = () -> requestActiveStatus("track should have ended");
     private final AndroidAutoRefresh androidAutoRefresh;
-    // With the car connected: a player stuck at the end of a track (see StuckTrack) is moved on to the next track,
-    // what the driver had to do by hand.
-    private final StuckTrack stuckTrack = new StuckTrack();
-    private final Runnable stuckCheck = () -> requestActiveStatus("still at the end of the track");
     // Position saved when Power switched the active player off, if LMS is set to pause it then. A Squeezelite
     // player disconnects when switched off, so LMS stops it and forgets the position: seek back once it plays again.
     private String resumePlayer;
@@ -427,6 +410,14 @@ public class ControlService extends MediaBrowserServiceCompat {
                     cometClient.getPlayerStatus(MainActivity.activePlayer);
                 }
             }
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public void requestStatus(String reason) {
+                if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
+                    Utils.debug("Re-reading the status: " + reason);
+                    cometClient.getPlayerStatus(MainActivity.activePlayer);
+                }
+            }
+            @Override public void skipTrack() { sendCommand(NEXT_COMMAND); }
             @Override public void refreshRediscover() {
                 getBrowseExecutor().execute(() -> {
                     if (getBrowseHelper().rediscoverChanged()) {
@@ -580,68 +571,6 @@ public class ControlService extends MediaBrowserServiceCompat {
             }
         }
         return false;
-    }
-
-    private void requestActiveStatus(String reason) {
-        if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
-            Utils.debug("Re-reading the status: " + reason);
-            cometClient.getPlayerStatus(MainActivity.activePlayer);
-        }
-    }
-
-    // Main thread. See RESUME_RECHECK_MS.
-    private void scheduleStatusChecks(PlayerStatus status) {
-        boolean playing = null!=status && !Utils.isEmpty(status.id) && status.id.equals(MainActivity.activePlayer) &&
-                status.isPlaying;
-        if (playing && !status.id.equals(playingStatusPlayer)) {
-            handler.removeCallbacks(resumeCheck);
-            for (long delay : RESUME_RECHECK_MS) {
-                handler.postDelayed(resumeCheck, delay);
-            }
-        }
-        playingStatusPlayer = playing ? status.id : null;
-        checkStuckTrack(playing ? status : null);
-        if (!playing || status.duration <= 0) {
-            handler.removeCallbacks(staleTimeCheck);
-            handler.removeCallbacks(trackEndCheck);
-            staleTimeChecks = 0;
-            return;
-        }
-        if (status.time >= status.duration - 500) {
-            handler.removeCallbacks(trackEndCheck);
-            if (staleTimeChecks < STALE_TIME_MAX_CHECKS) {
-                staleTimeChecks++;
-                handler.removeCallbacks(staleTimeCheck);
-                handler.postDelayed(staleTimeCheck, STALE_TIME_RECHECK_MS);
-            }
-            return;
-        }
-        staleTimeChecks = 0;
-        handler.removeCallbacks(staleTimeCheck);
-        handler.removeCallbacks(trackEndCheck);
-        handler.postDelayed(trackEndCheck, status.duration - status.time + TRACK_END_RECHECK_MS);
-    }
-
-    // Main thread, from scheduleStatusChecks: null when the active player isn't playing.
-    private void checkStuckTrack(PlayerStatus status) {
-        handler.removeCallbacks(stuckCheck);
-        long now = SystemClock.elapsedRealtime();
-        boolean stuck = null!=status && carSession.isConnected() && stuckTrack.check(status.id, status.trackId,
-                status.playlistIndex, true, status.time, status.duration, status.pushed, now);
-        if (null==status || !carSession.isConnected()) {
-            stuckTrack.check(null, 0, -1, false, 0, 0, false, now);
-            return;
-        }
-        if (stuck) {
-            Utils.warn("Stuck at the end of the track (" + status.title + ", index " + status.playlistIndex +
-                    ") for " + stuckTrack.stuckFor(now) / 1000 + " s, skipping to the next track");
-            sendCommand(NEXT_COMMAND);
-            return;
-        }
-        long wait = stuckTrack.msUntilCheck(now);
-        if (wait >= 0) {
-            handler.postDelayed(stuckCheck, wait + 100);
-        }
     }
 
     private synchronized MediaSessionCompat.Callback getMediaSessionCallback() {
@@ -908,7 +837,7 @@ public class ControlService extends MediaBrowserServiceCompat {
                     SystemClock.elapsedRealtime() - pausedHereAt > 3000) {
                 pausedHereAt = 0; // playing again
             }
-            scheduleStatusChecks(status);
+            androidAutoRefresh.statusChanged(status);
         });
         handler.post(() -> carResumeController.status(status));
         handler.post(this::updateNotification);
