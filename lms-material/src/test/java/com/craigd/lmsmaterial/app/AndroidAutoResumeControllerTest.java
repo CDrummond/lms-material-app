@@ -66,6 +66,29 @@ public class AndroidAutoResumeControllerTest {
         assertFalse(host.prefs.contains("auto_resume_state"));
     }
 
+    @Test public void reconnectWaitsForPendingDisconnectSave() {
+        Host host = new Host();
+        host.mode = "play";
+        host.prefs.edit().remove("auto_resume_state").commit();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.save("phone", host.status, 0, -1);
+        controller.load();
+        host.next(); // Save runs before the queued load.
+        host.next(); // Load schedules a status check.
+        host.next();
+        assertEquals(1, host.resumed);
+        assertFalse(host.prefs.contains("auto_resume_state"));
+    }
+
+    @Test public void disconnectDoesNotSaveStateAfterUserPause() {
+        Host host = new Host();
+        host.mode = "pause";
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.save("phone", host.status, 100, 100);
+        host.next();
+        assertFalse(host.prefs.contains("auto_resume_state"));
+    }
+
     @Test public void disconnectedDuringStatusReadKeepsSavedState() {
         Host host = new Host();
         AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
