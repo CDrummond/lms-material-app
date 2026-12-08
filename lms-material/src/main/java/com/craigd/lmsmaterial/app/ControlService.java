@@ -75,6 +75,7 @@ import java.net.URLConnection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 
@@ -117,8 +118,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     // With "Ignore the car's play on connect", a play from Android Auto this soon after the car connects is dropped
     // (seen 2-13 s after the connect, with Android Auto's "Start music automatically" off).
     private static final long CONNECT_PLAY_IGNORE_MS = 15000;
-    // How long to wait for the local player app to show up in LMS after starting it.
-    private static final int AUTO_PLAYER_TIMEOUT_MS = 20000;
     // On car connect, restart the player app if the default player is not connected after this long...
     private static final int PLAYER_RESTART_MS = 10000;
     // ...but only this many times.
@@ -182,9 +181,8 @@ public class ControlService extends MediaBrowserServiceCompat {
     private boolean playerWasUnavailable;
     private final Runnable playerAvailabilityCheck = this::checkPlayerAvailability;
     private long lastAutoConnect = 0;
-    private long autoPlayerDeadline;
     private boolean autoPlayerStarted;
-    private final Runnable autoPlayerCheck = this::checkAutoPlayer;
+    private final AndroidAutoPlayerStartup androidAutoPlayerStartup;
     // The player app was started for the player being waited for: switch it on once it connects, and
     // restart the player app if it doesn't (set on car connect with "Only control default", and by Power)
     private boolean playerStartPending;
@@ -366,6 +364,23 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     public ControlService() {
         handler = new Handler(Looper.getMainLooper());
+        androidAutoPlayerStartup = new AndroidAutoPlayerStartup(handler, new AndroidAutoPlayerStartup.Host() {
+            @Override public void execute(Runnable job) { getBrowseExecutor().execute(job); }
+            @Override public List<PlayerAvailability.Player> fetchPlayers() { return ControlService.this.fetchPlayers(); }
+            @Override public String defaultPlayer() { return prefs.getString(SettingsActivity.DEFAULT_PLAYER_PREF_KEY, null); }
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public String localPlayerId() { return prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null); }
+            @Override public Set<String> localAddresses() { return MainActivity.getLocalIpAddresses(); }
+            @Override public boolean playerStarted() { return autoPlayerStarted; }
+            @Override public boolean hasPlayerApp() { return ControlService.this.hasPlayerApp(); }
+            @Override public void usePlayer(PlayerAvailability.Player player, boolean switchOn) {
+                useAutoPlayer(player, switchOn);
+            }
+            @Override public void noPlayer() {
+                Utils.debug("No connected player for Android Auto");
+                startPlayerAvailabilityCheck();
+            }
+        });
         carResumeController = new AndroidAutoResumeController(handler, new AndroidAutoResumeController.Host() {
             @Override public SharedPreferences preferences() { return prefs; }
             @Override public boolean carConnected() { return carConnected; }
@@ -1183,7 +1198,7 @@ public class ControlService extends MediaBrowserServiceCompat {
             browseExecutor = null;
         }
         cancelPlayerAvailabilityCheck();
-        handler.removeCallbacks(autoPlayerCheck);
+        androidAutoPlayerStartup.stop();
         handler.removeCallbacks(commandStatusRefresh);
         browseHelper = null;
         if (null!=mediaSession) {
@@ -1972,39 +1987,7 @@ public class ControlService extends MediaBrowserServiceCompat {
             return;
         }
         cancelPlayerAvailabilityCheck();
-        autoPlayerDeadline = now + AUTO_PLAYER_TIMEOUT_MS;
-        handler.removeCallbacks(autoPlayerCheck);
-        handler.post(autoPlayerCheck);
-    }
-
-    private void checkAutoPlayer() {
-        getBrowseExecutor().execute(() -> {
-            List<PlayerAvailability.Player> players = fetchPlayers();
-            handler.post(() -> autoPlayerChecked(players));
-        });
-    }
-
-    private void autoPlayerChecked(List<PlayerAvailability.Player> players) {
-        String defaultPlayer = prefs.getString(SettingsActivity.DEFAULT_PLAYER_PREF_KEY, null);
-        defaultPlayer = null==defaultPlayer || defaultPlayer.trim().isEmpty() ? null : defaultPlayer.trim();
-        PlayerAvailability.Player active = PlayerAvailability.findConnectedPlayer(players, MainActivity.activePlayer);
-        PlayerAvailability.Player local = autoPlayerStarted
-                ? PlayerAvailability.findConnectedLocalPlayer(players, MainActivity.getLocalIpAddresses(),
-                        prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null), hasPlayerApp())
-                : null;
-        AndroidAutoPlayerSelection.Result selected = AndroidAutoPlayerSelection.choose(players, active, local,
-                defaultPlayer, autoPlayerStarted, SystemClock.elapsedRealtime() < autoPlayerDeadline);
-        if (selected.wait) {
-            // Give the player app a few seconds to start and register with LMS.
-            handler.postDelayed(autoPlayerCheck, PLAYER_AVAILABILITY_RETRY_MS);
-            return;
-        }
-        if (null!=selected.player) {
-            useAutoPlayer(selected.player, selected.switchOn);
-        } else {
-            Utils.debug("No connected player for Android Auto");
-            startPlayerAvailabilityCheck();
-        }
+        androidAutoPlayerStartup.start(now);
     }
 
     // switchOn: the player is this phone's, whose app was started for this connect. Any other player (e.g. one at
