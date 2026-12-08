@@ -46,12 +46,6 @@ final class AndroidAutoQueue {
         }
     }
 
-    static List<MediaSessionCompat.QueueItem> items(Context context, JSONArray loop, int start) throws Exception {
-        List<MediaSessionCompat.QueueItem> items = new ArrayList<>();
-        appendItems(items, context, loop, start);
-        return items;
-    }
-
     private static void appendItems(List<MediaSessionCompat.QueueItem> items, Context context, JSONArray loop, int start) throws Exception {
         for (int i = 0; i < loop.length(); i++) {
             JSONObject track = loop.getJSONObject(i);

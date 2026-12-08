@@ -11,7 +11,6 @@ import static org.mockito.Mockito.when;
 import android.content.Context;
 import android.support.v4.media.session.MediaSessionCompat;
 import org.robolectric.RuntimeEnvironment;
-import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -22,8 +21,12 @@ import java.util.List;
 public class AndroidAutoQueueTest {
     @Test public void queueUsesServerIndexAndRemoteTitle() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
-        JSONArray rows = new JSONArray("[{\"playlist index\":7,\"title\":\"http://radio\",\"remote_title\":\"Station\",\"artist\":\"Artist\"},{\"title\":\"Song\"}]");
-        List<MediaSessionCompat.QueueItem> items = AndroidAutoQueue.items(context, rows, 5);
+        JsonRpc rpc = mock(JsonRpc.class);
+        JSONObject response = new JSONObject("{\"result\":{\"playlist_tracks\":1000,\"playlist_loop\":[{\"playlist index\":7,\"title\":\"http://radio\",\"remote_title\":\"Station\",\"artist\":\"Artist\"},{\"title\":\"Song\"}]}}");
+        when(rpc.sendMessageSync(anyString(), any(String[].class), anyInt())).thenReturn(response);
+        AndroidAutoQueue.Result loaded = new AndroidAutoQueue.Result(null, 0, 5);
+        AndroidAutoQueue.load(loaded, context, rpc, "player", 15);
+        List<MediaSessionCompat.QueueItem> items = loaded.items;
         assertEquals(7, items.get(0).getQueueId());
         assertEquals("queue/7", items.get(0).getDescription().getMediaId());
         assertEquals("Station", items.get(0).getDescription().getTitle().toString());

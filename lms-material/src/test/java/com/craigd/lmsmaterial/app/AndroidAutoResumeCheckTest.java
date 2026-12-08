@@ -13,35 +13,35 @@ public class AndroidAutoResumeCheckTest {
     }
 
     @Test public void disconnectedDuringReadDoesNotResumeOrClear() {
-        AndroidAutoResumeCheck check = new AndroidAutoResumeCheck();
+        AndroidAutoResumeController.ResumeCheck check = new AndroidAutoResumeController.ResumeCheck();
         assertTrue(check.begin(resume, false, 1));
-        AndroidAutoResumeCheck.Outcome result = check.finish(resume, resume, false, 1, "phone", state());
-        assertEquals(AndroidAutoResumeCheck.Action.DISCONNECTED, result.action);
+        AndroidAutoResumeController.ResumeCheck.Outcome result = check.finish(resume, resume, false, 1, "phone", state());
+        assertEquals(AndroidAutoResumeController.ResumeCheck.Action.DISCONNECTED, result.action);
     }
 
     @Test public void pauseDuringReadCancelsResume() {
-        AndroidAutoResumeCheck check = new AndroidAutoResumeCheck();
+        AndroidAutoResumeController.ResumeCheck check = new AndroidAutoResumeController.ResumeCheck();
         assertTrue(check.begin(resume, false, 1));
-        AndroidAutoResumeCheck.Outcome result = check.finish(resume, resume, true, 2, "phone", state());
-        assertEquals(AndroidAutoResumeCheck.Action.CANCELLED, result.action);
+        AndroidAutoResumeController.ResumeCheck.Outcome result = check.finish(resume, resume, true, 2, "phone", state());
+        assertEquals(AndroidAutoResumeController.ResumeCheck.Action.CANCELLED, result.action);
     }
 
     @Test public void validSavedPositionResumesAndNewerPlayerStateDoesNot() {
-        AndroidAutoResumeCheck check = new AndroidAutoResumeCheck();
+        AndroidAutoResumeController.ResumeCheck check = new AndroidAutoResumeController.ResumeCheck();
         assertTrue(check.begin(resume, false, 1));
-        assertEquals(AndroidAutoResumeCheck.Action.RESUME, check.finish(resume, resume, true, 1, "phone", state()).action);
+        assertEquals(AndroidAutoResumeController.ResumeCheck.Action.RESUME, check.finish(resume, resume, true, 1, "phone", state()).action);
         assertTrue(check.begin(resume, false, 1));
         AndroidAutoCarState.Snapshot moved = state(); moved.index = 4;
-        assertEquals(AndroidAutoResumeCheck.Action.MOVED, check.finish(resume, resume, true, 1, "phone", moved).action);
+        assertEquals(AndroidAutoResumeController.ResumeCheck.Action.MOVED, check.finish(resume, resume, true, 1, "phone", moved).action);
     }
 
     @Test public void manualPlayDuringPendingReadIsPreserved() {
-        AndroidAutoResumeCheck check = new AndroidAutoResumeCheck();
+        AndroidAutoResumeController.ResumeCheck check = new AndroidAutoResumeController.ResumeCheck();
         assertTrue(check.begin(resume, false, 1));
         assertFalse(check.begin(resume, true, 1));
         AndroidAutoCarState.Snapshot failed = state(); failed.ok = false;
-        AndroidAutoResumeCheck.Outcome result = check.finish(resume, resume, true, 1, "phone", failed);
-        assertEquals(AndroidAutoResumeCheck.Action.RETRY, result.action);
+        AndroidAutoResumeController.ResumeCheck.Outcome result = check.finish(resume, resume, true, 1, "phone", failed);
+        assertEquals(AndroidAutoResumeController.ResumeCheck.Action.RETRY, result.action);
         assertTrue(result.play);
     }
 }

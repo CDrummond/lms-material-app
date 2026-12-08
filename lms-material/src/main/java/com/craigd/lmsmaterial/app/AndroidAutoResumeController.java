@@ -29,7 +29,7 @@ final class AndroidAutoResumeController {
 
     private final Handler handler;
     private final Host host;
-    private final AndroidAutoResumeCheck check = new AndroidAutoResumeCheck();
+    private final ResumeCheck check = new ResumeCheck();
     private CarResume resume;
 
     AndroidAutoResumeController(Handler handler, Host host) {
@@ -98,23 +98,23 @@ final class AndroidAutoResumeController {
     }
 
     private void checked(CarResume saved, AndroidAutoCarState.Snapshot state) {
-        AndroidAutoResumeCheck.Outcome outcome = check.finish(saved, resume, host.carConnected(),
+        ResumeCheck.Outcome outcome = check.finish(saved, resume, host.carConnected(),
                 host.cancelCount(), host.activePlayer(), state);
-        if (outcome.action == AndroidAutoResumeCheck.Action.DISCONNECTED) {
+        if (outcome.action == ResumeCheck.Action.DISCONNECTED) {
             Utils.debug("Car disconnected during the resume check, not resuming");
             return;
         }
-        if (outcome.action == AndroidAutoResumeCheck.Action.CANCELLED) {
+        if (outcome.action == ResumeCheck.Action.CANCELLED) {
             clear("paused during the resume check");
             return;
         }
-        if (outcome.action == AndroidAutoResumeCheck.Action.RETRY) {
+        if (outcome.action == ResumeCheck.Action.RETRY) {
             if (outcome.play) {
                 host.playCurrent();
             }
             return;
         }
-        if (outcome.action == AndroidAutoResumeCheck.Action.MOVED) {
+        if (outcome.action == ResumeCheck.Action.MOVED) {
             clear(outcome.reason);
             if (outcome.play) {
                 host.playCurrent();
@@ -136,5 +136,60 @@ final class AndroidAutoResumeController {
     void clearState() {
         resume = null;
         check.clearPlay();
+    }
+    /** Tracks a saved-position check while the LMS status request is in flight. */
+    static final class ResumeCheck {
+        enum Action { DISCONNECTED, CANCELLED, RETRY, MOVED, RESUME }
+
+        static final class Outcome {
+            final Action action;
+            final boolean play;
+            final String reason;
+
+            Outcome(Action action, boolean play, String reason) {
+                this.action = action;
+                this.play = play;
+                this.reason = reason;
+            }
+        }
+
+        private boolean checking;
+        private boolean play;
+        private int cancellations;
+
+        boolean begin(CarResume resume, boolean requestedPlay, int cancelCount) {
+            play |= requestedPlay;
+            if (requestedPlay || !checking) {
+                cancellations = cancelCount;
+            }
+            if (null==resume || checking) {
+                return false;
+            }
+            checking = true;
+            return true;
+        }
+
+        Outcome finish(CarResume requested, CarResume current, boolean carConnected, int cancelCount,
+                       String activePlayer, AndroidAutoCarState.Snapshot state) {
+            checking = false;
+            boolean requestedPlay = play;
+            play = false;
+            if (!carConnected) {
+                return new Outcome(Action.DISCONNECTED, requestedPlay, null);
+            }
+            if (cancellations != cancelCount) {
+                return new Outcome(Action.CANCELLED, requestedPlay, null);
+            }
+            if (requested != current || !state.ok || !requested.player.equals(activePlayer)) {
+                return new Outcome(Action.RETRY, requestedPlay, null);
+            }
+            String moved = CarResume.movedOn(requested, state.index, state.trackId, state.time);
+            return null!=moved ? new Outcome(Action.MOVED, requestedPlay, moved)
+                               : new Outcome(Action.RESUME, requestedPlay, null);
+        }
+
+        void clearPlay() {
+            play = false;
+        }
     }
 }
