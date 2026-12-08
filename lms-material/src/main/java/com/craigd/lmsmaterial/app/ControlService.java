@@ -247,9 +247,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     private final ReconnectStop reconnectStop = new ReconnectStop(); // guarded by this
     private volatile long pauseSentAt; // elapsedRealtime of the last pause sent to LMS from here
     private volatile long powerOffSentAt; // ... and of the last Power off
-    private boolean carResumeChecking;
-    private boolean carResumePlay; // a play arrived during the check
-    private int carResumeCancels; // playRequests.cancelCount() when the check started, or the last play during it
+    private final AndroidAutoResumeCheck carResumeCheck = new AndroidAutoResumeCheck();
     // The player last seen playing, and when (elapsedRealtime, also set when it stops playing): whether it was
     // playing shortly before the car disconnected.
     private String playingPlayer;
@@ -1829,47 +1827,39 @@ public class ControlService extends MediaBrowserServiceCompat {
     // queue index, and not played on past the saved position (a restarted player is at 0:00). If it moved on
     // since, nothing is resumed (and play, a play from a controller during the check, just plays).
     private void checkCarResume(boolean play) {
-        carResumePlay |= play;
         CarResume resume = carResume;
-        if (play || !carResumeChecking) {
-            // A Pause before this counts no more: the latest request is to play (or nothing yet).
-            carResumeCancels = playRequests.cancelCount();
-        }
-        if (null==resume || carResumeChecking) {
+        if (!carResumeCheck.begin(resume, play, playRequests.cancelCount())) {
             return;
         }
-        carResumeChecking = true;
         getBrowseExecutor().execute(() -> {
             AndroidAutoCarState.Snapshot state = AndroidAutoCarState.snapshot(() -> fetchCarStatus(resume.player));
-            handler.post(() -> carResumeChecked(resume, state.ok, state.playing, state.index, state.trackId, state.time));
+            handler.post(() -> carResumeChecked(resume, state));
         });
     }
 
-    private void carResumeChecked(CarResume resume, boolean ok, boolean playing, int current, long trackId, long time) {
-        carResumeChecking = false;
-        boolean play = carResumePlay;
-        carResumePlay = false;
-        if (!carConnected) {
+    private void carResumeChecked(CarResume resume, AndroidAutoCarState.Snapshot state) {
+        AndroidAutoResumeCheck.Outcome outcome = carResumeCheck.finish(resume, carResume, carConnected,
+                playRequests.cancelCount(), MainActivity.activePlayer, state);
+        if (outcome.action == AndroidAutoResumeCheck.Action.DISCONNECTED) {
             // The car left during the check: nothing is played (the saved state was kept for the next drive).
             Utils.debug("Car disconnected during the resume check, not resuming");
             return;
         }
-        if (carResumeCancels != playRequests.cancelCount()) {
+        if (outcome.action == AndroidAutoResumeCheck.Action.CANCELLED) {
             // Paused (or another player selected) while the status was read: the user doesn't want it to play.
             clearCarResume("paused during the resume check");
             return;
         }
-        if (resume != carResume || !ok || !resume.player.equals(MainActivity.activePlayer)) {
+        if (outcome.action == AndroidAutoResumeCheck.Action.RETRY) {
             // Cleared meanwhile, or the status couldn't be read (tried again on the next status).
-            if (play) {
+            if (outcome.play) {
                 playCurrent();
             }
             return;
         }
-        String moved = CarResume.movedOn(resume, current, trackId, time);
-        if (null!=moved) {
-            clearCarResume(moved);
-            if (play) {
+        if (outcome.action == AndroidAutoResumeCheck.Action.MOVED) {
+            clearCarResume(outcome.reason);
+            if (outcome.play) {
                 playCurrent();
             }
             return;
@@ -1880,7 +1870,7 @@ public class ControlService extends MediaBrowserServiceCompat {
         synchronized (this) {
             carResumeSeeking = resume;
         }
-        if (playing) {
+        if (state.playing) {
             handler.removeCallbacks(commandStatusRefresh);
             handler.post(commandStatusRefresh);
         } else {
@@ -1899,7 +1889,7 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     private void clearCarResumeState() {
         carResume = null;
-        carResumePlay = false;
+        carResumeCheck.clearPlay();
     }
 
     // Main thread only; play is run on the main thread.
