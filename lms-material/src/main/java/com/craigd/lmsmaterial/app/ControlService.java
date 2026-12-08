@@ -113,8 +113,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     private static final int PLAYER_AVAILABILITY_TIMEOUT_MS = 15000;
     private static final int RESTRICTED_PLAYER_RETRY_MS = 5000;
     private static final String ANDROID_AUTO_PKG = "com.google.android.projection.gearhead";
-    // Android Auto may ask for the root several times while starting - only react once (reset on disconnect).
-    private static final long AUTO_CONNECT_DEBOUNCE_MS = 30000;
     // With "Ignore the car's play on connect", a play from Android Auto this soon after the car connects is dropped
     // (seen 2-13 s after the connect, with Android Auto's "Start music automatically" off).
     private static final long CONNECT_PLAY_IGNORE_MS = 15000;
@@ -180,7 +178,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     private long playerAvailabilityDeadline;
     private boolean playerWasUnavailable;
     private final Runnable playerAvailabilityCheck = this::checkPlayerAvailability;
-    private long lastAutoConnect = 0;
     private boolean autoPlayerStarted;
     private final AndroidAutoPlayerStartup androidAutoPlayerStartup;
     // The player app was started for the player being waited for: switch it on once it connects, and
@@ -247,9 +244,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     // playing shortly before the car disconnected.
     private String playingPlayer;
     private long playingSeenAt;
-    private boolean carConnected;
-    private boolean carStateConnected; // last state read from Android Auto's car connection provider
-    private boolean carStateKnown; // that provider has been read
+    private final AndroidAutoSession carSession = new AndroidAutoSession();
     private final Runnable commandStatusRefresh = () -> {
         if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
             cometClient.getPlayerStatus(MainActivity.activePlayer);
@@ -383,9 +378,9 @@ public class ControlService extends MediaBrowserServiceCompat {
         });
         carResumeController = new AndroidAutoResumeController(handler, new AndroidAutoResumeController.Host() {
             @Override public SharedPreferences preferences() { return prefs; }
-            @Override public boolean carConnected() { return carConnected; }
-            @Override public boolean carStateKnown() { return carStateKnown; }
-            @Override public boolean carStateConnected() { return carStateConnected; }
+            @Override public boolean carConnected() { return carSession.isConnected(); }
+            @Override public boolean carStateKnown() { return carSession.isStateKnown(); }
+            @Override public boolean carStateConnected() { return carSession.isStateConnected(); }
             @Override public PlayerStatus lastStatus() { return lastStatus; }
             @Override public String activePlayer() { return MainActivity.activePlayer; }
             @Override public int cancelCount() { return playRequests.cancelCount(); }
@@ -408,7 +403,7 @@ public class ControlService extends MediaBrowserServiceCompat {
         });
         androidAutoRefresh = new AndroidAutoRefresh(handler, new AndroidAutoRefresh.Host() {
             @Override public boolean carConnected() {
-                return carConnected;
+                return carSession.isConnected();
             }
             @Override public void refreshStatus() {
                 if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
@@ -428,7 +423,7 @@ public class ControlService extends MediaBrowserServiceCompat {
         });
         carResumeGuard = new AndroidAutoResumeGuard(handler, new AndroidAutoResumeGuard.Host() {
             @Override public boolean carConnected() {
-                return carConnected;
+                return carSession.isConnected();
             }
             @Override public void readMode(String player, AndroidAutoResumeGuard.ModeCallback callback) {
                 if (null==rpc) {
@@ -549,7 +544,7 @@ public class ControlService extends MediaBrowserServiceCompat {
      */
     private boolean isConnectAutoPlay() {
         if (!prefs.getBoolean(SettingsActivity.IGNORE_CONNECT_PLAY_PREF_KEY, false) ||
-                0==lastAutoConnect || SystemClock.elapsedRealtime() - lastAutoConnect > CONNECT_PLAY_IGNORE_MS) {
+                0==carSession.lastConnectAt() || SystemClock.elapsedRealtime() - carSession.lastConnectAt() > CONNECT_PLAY_IGNORE_MS) {
             return false;
         }
         androidx.media.MediaSessionManager.RemoteUserInfo info = controllerInfo();
@@ -614,9 +609,9 @@ public class ControlService extends MediaBrowserServiceCompat {
     private void checkStuckTrack(PlayerStatus status) {
         handler.removeCallbacks(stuckCheck);
         long now = SystemClock.elapsedRealtime();
-        boolean stuck = null!=status && carConnected && stuckTrack.check(status.id, status.trackId,
+        boolean stuck = null!=status && carSession.isConnected() && stuckTrack.check(status.id, status.trackId,
                 status.playlistIndex, true, status.time, status.duration, status.pushed, now);
-        if (null==status || !carConnected) {
+        if (null==status || !carSession.isConnected()) {
             stuckTrack.check(null, 0, -1, false, 0, 0, false, now);
             return;
         }
@@ -855,7 +850,7 @@ public class ControlService extends MediaBrowserServiceCompat {
                     0==lastStatus.shuffle ? R.drawable.ic_shuffle_off : R.drawable.ic_shuffle);
         }
         // In the car Android Auto restarts the app straight away, so Quit would only restart the player app.
-        if (!carConnected) {
+        if (!carSession.isConnected()) {
             builder.addCustomAction(ACTION_QUIT, getString(R.string.quit), R.drawable.ic_action_quit);
         }
         return builder;
@@ -1914,33 +1909,26 @@ public class ControlService extends MediaBrowserServiceCompat {
     }
 
     private void carConnectionChanged(boolean connected) {
-        // Only a change of the state is a disconnect: when the service starts, the first read can still
-        // say disconnected after onGetRoot has already seen the car.
-        boolean changed = connected != carStateConnected;
-        carStateConnected = connected;
-        carStateKnown = true;
-        if (connected && changed && carConnected) {
-            carResumeController.status(lastStatus); // the resume waited for the confirmed connection
-        }
-        if (connected != carConnected && (connected || changed)) {
-            Utils.debug("Car " + (connected ? "connected" : "disconnected"));
-            if (connected) {
-                androidAutoConnected();
-            } else {
-                carConnected = false;
-                lastAutoConnect = 0; // the debounce is only for repeats within one connection
-                // A play still waiting for the player app would now start on the phone's speaker.
-                cancelPendingPlay("car disconnected");
-                boolean dropped = dropCarResumeSeek();
-                if (!dropped && carResumeSentJustNow()) {
-                    dropped = keepCarResumeState();
-                }
-                if (!dropped) {
-                    saveCarState();
-                }
-                checkCarResumeRace();
-                updateMediaSession();
+        AndroidAutoSession.Event event = carSession.providerState(connected);
+        if (event == AndroidAutoSession.Event.CONFIRMED) {
+            carResumeController.status(lastStatus);
+        } else if (event == AndroidAutoSession.Event.CONNECTED) {
+            Utils.debug("Car connected");
+            androidAutoConnected();
+        } else if (event == AndroidAutoSession.Event.DISCONNECTED) {
+            Utils.debug("Car disconnected");
+            carSession.disconnected();
+            // A play still waiting for the player app would now start on the phone's speaker.
+            cancelPendingPlay("car disconnected");
+            boolean dropped = dropCarResumeSeek();
+            if (!dropped && carResumeSentJustNow()) {
+                dropped = keepCarResumeState();
             }
+            if (!dropped) {
+                saveCarState();
+            }
+            checkCarResumeRace();
+            updateMediaSession();
         }
     }
 
@@ -1950,16 +1938,14 @@ public class ControlService extends MediaBrowserServiceCompat {
      * player app is restarted if its player does not connect, and the player is switched on.
      */
     private void androidAutoConnected() {
-        if (!carConnected) {
-            carConnected = true;
+        if (carSession.markConnected()) {
             updateMediaSession(); // hides Quit
             androidAutoRefresh.startStatus();
         }
         long now = SystemClock.elapsedRealtime();
-        if (0!=lastAutoConnect && now - lastAutoConnect < AUTO_CONNECT_DEBOUNCE_MS) {
+        if (!carSession.startIfDue(now)) {
             return;
         }
-        lastAutoConnect = now;
         Utils.debug("Android Auto connected");
         carResumeController.load();
         getBrowseHelper().prefetchDailyLists();
