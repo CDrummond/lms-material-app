@@ -25,9 +25,10 @@ public class AndroidAutoPlayerStartupTest {
         PlayerAvailability.Player selected;
         int checks, unavailable;
         boolean switchedOn;
+        String defaultName = "Phone";
         public void execute(Runnable job) { job.run(); }
         public List<PlayerAvailability.Player> fetchPlayers() { checks++; return players; }
-        public String defaultPlayer() { return "Phone"; }
+        public String defaultPlayer() { return defaultName; }
         public String activePlayer() { return "remote"; }
         public String localPlayerId() { return "local"; }
         public Set<String> localAddresses() { return Collections.singleton("192.0.2.1"); }
@@ -68,5 +69,26 @@ public class AndroidAutoPlayerStartupTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
         assertEquals(count, host.checks);
         assertNull(host.selected);
+    }
+
+    @Test public void connectedDefaultRemoteDoesNotWaitForLocalPlayer() {
+        Host host = new Host();
+        host.defaultName = "Kitchen";
+        AndroidAutoPlayerStartup startup = new AndroidAutoPlayerStartup(new Handler(Looper.getMainLooper()), host);
+        startup.start(android.os.SystemClock.elapsedRealtime());
+        shadowOf(Looper.getMainLooper()).idle();
+        assertSame(host.remote, host.selected);
+        assertFalse(host.switchedOn);
+        assertEquals(1, host.checks);
+    }
+
+    @Test public void noConnectedPlayerFallsBackToAvailabilityCheckAfterDeadline() {
+        Host host = new Host();
+        host.players = Collections.emptyList();
+        AndroidAutoPlayerStartup startup = new AndroidAutoPlayerStartup(new Handler(Looper.getMainLooper()), host);
+        startup.start(android.os.SystemClock.elapsedRealtime());
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21));
+        assertNull(host.selected);
+        assertEquals(1, host.unavailable);
     }
 }
