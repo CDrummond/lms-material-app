@@ -1637,23 +1637,7 @@ public class ControlService extends MediaBrowserServiceCompat {
         long sincePlaying = playerId.equals(playingPlayer) ? now - playingSeenAt : -1;
         long sinceUserPause = 0!=pausedHereAt && playerId.equals(pausedHerePlayer) &&
                 (!pausedHereByKey || now - pausedHereAt >= KEY_PAUSE_BEFORE_DISCONNECT_MS) ? now - pausedHereAt : -1;
-        getBrowseExecutor().execute(() -> {
-            CarResume state = fetchCarState(playerId, status, sincePlaying, sinceUserPause);
-            Utils.debug("Saving car state: " + state);
-            if (null==state) {
-                prefs.edit().remove(AndroidAutoResumeController.STATE_PREF_KEY).apply();
-            } else {
-                prefs.edit().putString(AndroidAutoResumeController.STATE_PREF_KEY, state.serialize()).apply();
-            }
-        });
-    }
-
-    // The player's current track and position, from LMS, or from the last status if LMS can't be reached; null if
-    // it wasn't playing (CarResume.wasPlaying; sincePlaying: ms since it was last seen playing, -1 if not).
-    // Called on the browse executor.
-    // sinceUserPause: ms since the user paused it through this app (see pausedHereAt), -1 if not.
-    private CarResume fetchCarState(String playerId, PlayerStatus status, long sincePlaying, long sinceUserPause) {
-        return AndroidAutoCarState.read(playerId, status, sincePlaying, sinceUserPause, () -> fetchCarStatus(playerId));
+        carResumeController.save(playerId, status, sincePlaying, sinceUserPause);
     }
 
     private JSONObject fetchCarStatus(String playerId) throws Exception {

@@ -9,7 +9,7 @@ import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
 
 import org.json.JSONObject;
 
-/** Loads and checks the playback position saved when Android Auto disconnected. */
+/** Saves and restores the playback position when Android Auto disconnects and reconnects. */
 final class AndroidAutoResumeController {
     static final String STATE_PREF_KEY = "auto_resume_state";
 
@@ -47,6 +47,21 @@ final class AndroidAutoResumeController {
         Utils.debug("Keeping the state saved for " + resume.player);
         resume = null;
         return true;
+    }
+
+    void save(String player, PlayerStatus status, long sincePlaying, long sinceUserPause) {
+        host.execute(() -> saveOnWorker(player, status, sincePlaying, sinceUserPause));
+    }
+
+    private void saveOnWorker(String player, PlayerStatus status, long sincePlaying, long sinceUserPause) {
+        CarResume state = AndroidAutoCarState.read(player, status, sincePlaying, sinceUserPause,
+                () -> host.readStatus(player));
+        Utils.debug("Saving car state: " + state);
+        if (null==state) {
+            host.preferences().edit().remove(STATE_PREF_KEY).apply();
+        } else {
+            host.preferences().edit().putString(STATE_PREF_KEY, state.serialize()).apply();
+        }
     }
 
     void load() {

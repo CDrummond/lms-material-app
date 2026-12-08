@@ -26,6 +26,7 @@ public class AndroidAutoResumeControllerTest {
         boolean connected = true;
         boolean projectionConfirmed = true;
         boolean statusUnavailable;
+        String mode = "stop";
         int cancelled, resumed, played;
         Host() { prefs.edit().clear().putBoolean(SettingsActivity.RESUME_ON_CONNECT_PREF_KEY, true)
                 .putString("auto_resume_state", "phone|42|3|65000").commit();
@@ -39,11 +40,30 @@ public class AndroidAutoResumeControllerTest {
         public int cancelCount() { return cancelled; }
         public void execute(Runnable job) { jobs.add(job); }
         public JSONObject readStatus(String player) throws Exception {
-            return statusUnavailable ? null : new JSONObject("{\"result\":{\"mode\":\"stop\",\"playlist_cur_index\":3,\"playlist_loop\":[{\"id\":42}]}}");
+            return statusUnavailable ? null : new JSONObject("{\"result\":{\"mode\":\"" + mode + "\",\"time\":65,\"playlist_cur_index\":3,\"playlist_loop\":[{\"id\":42}]}}");
         }
         public void resume(CarResume state, boolean playing) { resumed++; }
         public void playCurrent() { played++; }
         void next() { jobs.remove().run(); shadowOf(Looper.getMainLooper()).idle(); }
+    }
+
+    @Test public void disconnectSavesPlayingStateOnExecutor() {
+        Host host = new Host();
+        host.mode = "play";
+        host.prefs.edit().remove("auto_resume_state").commit();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.save("phone", host.status, 0, -1);
+        assertFalse(host.prefs.contains("auto_resume_state"));
+        host.next();
+        assertEquals("phone|42|3|65000", host.prefs.getString("auto_resume_state", null));
+    }
+
+    @Test public void disconnectClearsStateWhenStopped() {
+        Host host = new Host();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.save("phone", host.status, -1, -1);
+        host.next();
+        assertFalse(host.prefs.contains("auto_resume_state"));
     }
 
     @Test public void disconnectedDuringStatusReadKeepsSavedState() {
