@@ -4,6 +4,7 @@ package com.craigd.lmsmaterial.app;
 
 import android.content.SharedPreferences;
 import android.os.Handler;
+import android.os.SystemClock;
 
 import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
 
@@ -25,12 +26,17 @@ final class AndroidAutoResumeController {
         JSONObject readStatus(String player) throws Exception;
         void resume(CarResume state, boolean playing);
         void playCurrent();
+        void requestStatus(String player);
     }
 
     private final Handler handler;
     private final Host host;
     private final ResumeCheck check = new ResumeCheck();
     private CarResume resume;
+    private static final long RECONNECT_POLL_MS = 2000;
+    private final PlayerReconnectWait reconnectWait = new PlayerReconnectWait();
+    private final Runnable reconnectCheck = this::checkReconnect;
+    private boolean waitLogged;
 
     AndroidAutoResumeController(Handler handler, Host host) {
         this.handler = handler;
@@ -106,6 +112,10 @@ final class AndroidAutoResumeController {
         if (!check.begin(saved, play, host.cancelCount())) {
             return;
         }
+        if (waitForReconnect(saved)) {
+            check.postpone();
+            return;
+        }
         host.execute(() -> {
             AndroidAutoCarState.Snapshot state = AndroidAutoCarState.snapshot(() -> host.readStatus(saved.player));
             handler.post(() -> checked(saved, state));
@@ -151,6 +161,62 @@ final class AndroidAutoResumeController {
     void clearState() {
         resume = null;
         check.clearPlay();
+        waitLogged = false;
+        handler.removeCallbacks(reconnectCheck);
+    }
+
+    // The phone's network changed; last is the phone's own player's last status (null if unknown or another
+    // player's): only that player loses its connection to LMS with the phone's network.
+    void networkChanged(PlayerStatus last) {
+        reconnectWait.networkChanged(last, SystemClock.elapsedRealtime());
+    }
+
+    // Starting the car can move the phone from home WiFi to the car's adapter seconds before Android Auto connects:
+    // the resume's play then goes to the player's dead connection, which LMS still shows, and is lost: "playing" in
+    // silence. So the resume (whether started by a status or by a play, e.g. Android Auto's at connect) waits until
+    // LMS shows the player connected again; checkReconnect tries again. Main thread.
+    private boolean waitForReconnect(CarResume saved) {
+        PlayerStatus status = host.lastStatus();
+        long now = SystemClock.elapsedRealtime();
+        boolean waited = waitLogged;
+        long wait = reconnectWait.remaining(saved.player, null!=status && saved.player.equals(status.id)
+                ? status.ipPort : null, now);
+        if (wait > 0) {
+            if (!waited) {
+                Utils.debug("Waiting up to " + (wait / 1000) + " s for " + saved.player +
+                        " to reconnect after the network change before resuming");
+                waitLogged = true;
+            }
+            handler.removeCallbacks(reconnectCheck);
+            handler.postDelayed(reconnectCheck, Math.min(wait, RECONNECT_POLL_MS));
+            return true;
+        }
+        handler.removeCallbacks(reconnectCheck);
+        if (waited) {
+            waitLogged = false;
+            Utils.debug(reconnectWait.reconnected()
+                    ? "Resuming: " + saved.player + " is connected again, at " + status.ipPort
+                    : "Resuming: " + saved.player + " didn't reconnect in time");
+        }
+        return false;
+    }
+
+    // While a resume waits for the player to reconnect: read its status (the new connection may not be pushed),
+    // and resume anyway once the wait is over.
+    private void checkReconnect() {
+        CarResume saved = resume;
+        if (null==saved) {
+            waitLogged = false;
+            return;
+        }
+        if (reconnectWait.waitingFor(saved.player, SystemClock.elapsedRealtime())) {
+            host.requestStatus(saved.player);
+            handler.postDelayed(reconnectCheck, RECONNECT_POLL_MS);
+        } else if (check.playPending()) {
+            check(false); // a play is waiting: resume now, whatever the status
+        } else {
+            status(host.lastStatus());
+        }
     }
     /** Tracks a saved-position check while the LMS status request is in flight. */
     static final class ResumeCheck {
@@ -205,6 +271,15 @@ final class AndroidAutoResumeController {
 
         void clearPlay() {
             play = false;
+        }
+
+        // A check that begin() allowed is put off (the player is reconnecting): a requested play is kept.
+        void postpone() {
+            checking = false;
+        }
+
+        boolean playPending() {
+            return play;
         }
     }
 }

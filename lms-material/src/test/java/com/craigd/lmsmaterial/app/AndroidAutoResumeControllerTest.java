@@ -14,6 +14,7 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.LooperMode;
+import java.time.Duration;
 import java.util.ArrayDeque;
 
 @RunWith(RobolectricTestRunner.class)
@@ -27,7 +28,7 @@ public class AndroidAutoResumeControllerTest {
         boolean projectionConfirmed = true;
         boolean statusUnavailable;
         String mode = "stop";
-        int cancelled, resumed, played;
+        int cancelled, resumed, played, statusRequests;
         Host() { prefs.edit().clear().putBoolean(SettingsActivity.RESUME_ON_CONNECT_PREF_KEY, true)
                 .putString("auto_resume_state", "phone|42|3|65000").commit();
             status.id = "phone"; status.powered = true; status.playlistIndex = 3; }
@@ -44,6 +45,7 @@ public class AndroidAutoResumeControllerTest {
         }
         public void resume(CarResume state, boolean playing) { resumed++; }
         public void playCurrent() { played++; }
+        public void requestStatus(String player) { statusRequests++; }
         void next() { jobs.remove().run(); shadowOf(Looper.getMainLooper()).idle(); }
     }
 
@@ -137,5 +139,42 @@ public class AndroidAutoResumeControllerTest {
         assertEquals(0, host.resumed);
         assertEquals(1, host.played);
         assertTrue(host.prefs.contains("auto_resume_state"));
+    }
+
+    @Test public void resumeWaitsForThePlayerToReconnectAfterANetworkChange() {
+        Host host = new Host();
+        host.status.ipPort = "192.168.1.30:52246";
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.networkChanged(host.status);
+        controller.load(); host.next(); // status check: still on the old connection, waits
+        assertTrue(host.jobs.isEmpty());
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
+        assertEquals(1, host.statusRequests);
+        host.status.ipPort = "192.0.0.8:40000";
+        controller.status(host.status);
+        host.next();
+        assertEquals(1, host.resumed);
+    }
+
+    @Test public void playWaitingForTheReconnectResumesWhenTheWaitIsOver() {
+        Host host = new Host();
+        host.status.ipPort = "192.168.1.30:52246";
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.networkChanged(host.status);
+        controller.load(); host.next();
+        controller.check(true); // Android Auto's play at connect
+        assertTrue(host.jobs.isEmpty());
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(PlayerReconnectWait.WAIT_MS / 1000));
+        host.next();
+        assertEquals(1, host.resumed);
+    }
+
+    @Test public void anotherPlayersNetworkChangeDoesNotDelayTheResume() {
+        Host host = new Host();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.networkChanged(null);
+        controller.load(); host.next();
+        host.next();
+        assertEquals(1, host.resumed);
     }
 }

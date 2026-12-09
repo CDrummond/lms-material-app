@@ -380,6 +380,11 @@ public class ControlService extends MediaBrowserServiceCompat {
             @Override public JSONObject readStatus(String player) throws Exception { return fetchCarStatus(player); }
             @Override public void resume(CarResume state, boolean playing) { finishCarResume(state, playing); }
             @Override public void playCurrent() { ControlService.this.playCurrent(); }
+            @Override public void requestStatus(String player) {
+                if (null!=cometClient) {
+                    cometClient.getPlayerStatus(player);
+                }
+            }
         });
         androidAutoQueue = new AndroidAutoQueueController(this, handler, new AndroidAutoQueueController.Host() {
             @Override public PlayerStatus status() { return lastStatus; }
@@ -784,6 +789,12 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     private void networkConnectivityChanged() {
         Utils.debug("");
+        PlayerStatus last;
+        synchronized (this) {
+            last = lastStatus;
+        }
+        String localPlayer = prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null);
+        carResumeController.networkChanged(null!=last && null!=localPlayer && localPlayer.equals(last.id) ? last : null);
         resetBrowseHelper();
         if (Utils.isNetworkConnected(this)) {
             cometClient.setPlayer(MainActivity.activePlayer);
