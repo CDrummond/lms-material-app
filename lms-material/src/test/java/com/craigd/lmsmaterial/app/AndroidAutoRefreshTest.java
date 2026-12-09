@@ -21,12 +21,14 @@ public class AndroidAutoRefreshTest {
         boolean connected = true;
         int statusChecks, rediscoverChecks, skipped;
         final List<String> reasons = new ArrayList<>();
+        final List<Long> seeks = new ArrayList<>();
         public boolean carConnected() { return connected; }
         public void refreshStatus() { statusChecks++; }
         public void refreshRediscover() { rediscoverChecks++; }
         public String activePlayer() { return "phone"; }
         public void requestStatus(String reason) { reasons.add(reason); }
         public void skipTrack() { skipped++; }
+        public void seek(long ms) { seeks.add(ms); }
     }
 
     @Test public void statusIsRefreshedOnlyAfterItBecomesStale() {
@@ -90,5 +92,23 @@ public class AndroidAutoRefreshTest {
         refresh.statusChanged(status);
         refresh.statusChanged(status);
         assertEquals(1, host.skipped);
+    }
+
+    @Test public void stalledLibraryTrackIsSoughtOnceFromReadsOnly() {
+        Host host = new Host();
+        AndroidAutoRefresh refresh = new AndroidAutoRefresh(new Handler(Looper.getMainLooper()), host);
+        PlayerStatus status = new PlayerStatus();
+        status.id = "phone"; status.isPlaying = true; status.duration = 180000; status.time = 134000;
+        status.trackId = 42; status.playlistIndex = 3;
+        refresh.statusChanged(status);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(15));
+        status.pushed = true; // pushes don't count
+        refresh.statusChanged(status);
+        assertEquals(0, host.seeks.size());
+        status.pushed = false;
+        refresh.statusChanged(status);
+        refresh.statusChanged(status);
+        assertEquals(1, host.seeks.size());
+        assertEquals(134000L, (long) host.seeks.get(0));
     }
 }

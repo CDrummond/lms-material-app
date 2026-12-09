@@ -410,6 +410,7 @@ public class ControlService extends MediaBrowserServiceCompat {
                 }
             }
             @Override public void skipTrack() { sendCommand(NEXT_COMMAND); }
+            @Override public void seek(long ms) { sendCommand(new String[]{"time", String.valueOf(ms / 1000.0)}); }
             @Override public void refreshRediscover() {
                 getBrowseExecutor().execute(() -> {
                     if (getBrowseHelper().rediscoverChanged()) {

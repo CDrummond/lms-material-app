@@ -7,7 +7,7 @@ import android.os.SystemClock;
 
 import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
 
-/** Schedules status and library refreshes and detects tracks stuck while the car is connected. */
+/** Schedules status and library refreshes and detects tracks stuck or stalled while the car is connected. */
 final class AndroidAutoRefresh {
     private static final long STATUS_MAX_AGE_MS = 15000;
     private static final long STATUS_POLL_MS = 5000;
@@ -20,6 +20,7 @@ final class AndroidAutoRefresh {
         String activePlayer();
         void requestStatus(String reason);
         void skipTrack();
+        void seek(long ms);
     }
 
     private final Handler handler;
@@ -38,6 +39,10 @@ final class AndroidAutoRefresh {
     private final Runnable trackEndCheck = () -> requestStatus("track should have ended");
     private final StuckTrack stuckTrack = new StuckTrack();
     private final Runnable stuckCheck = () -> requestStatus("still at the end of the track");
+    // A player LMS reports as playing whose position doesn't move (see StalledPlay) is sent a seek to its
+    // position, so LMS streams the track again.
+    private final StalledPlay stalledPlay = new StalledPlay();
+    private final Runnable stalledCheck = () -> requestStatus("position not moving");
     private final Runnable statusPoll = new Runnable() {
         @Override public void run() {
             handler.removeCallbacks(this);
@@ -89,6 +94,7 @@ final class AndroidAutoRefresh {
         }
         playingStatusPlayer = playing ? status.id : null;
         checkStuckTrack(playing ? status : null);
+        checkStalledPlay(playing ? status : null);
         if (!playing || status.duration <= 0) {
             handler.removeCallbacks(staleTimeCheck);
             handler.removeCallbacks(trackEndCheck);
@@ -129,6 +135,32 @@ final class AndroidAutoRefresh {
         long wait = stuckTrack.msUntilCheck(now);
         if (wait >= 0) {
             handler.postDelayed(stuckCheck, wait + 100);
+        }
+    }
+
+    // Main thread, from statusChanged: null when the active player isn't playing. Pushes are skipped: only
+    // reads count (see StalledPlay).
+    private void checkStalledPlay(PlayerStatus status) {
+        if (null!=status && status.pushed && host.carConnected()) {
+            return;
+        }
+        handler.removeCallbacks(stalledCheck);
+        long now = SystemClock.elapsedRealtime();
+        if (null==status || !host.carConnected()) {
+            stalledPlay.check(null, 0, -1, false, 0, 0, now);
+            return;
+        }
+        if (stalledPlay.check(status.id, status.trackId, status.playlistIndex, true, status.time, status.duration,
+                now)) {
+            Utils.warn("Playing but not moving at " + Utils.timeStr(status.time) + " (" + status.title + ", index " +
+                    status.playlistIndex + ") for " + stalledPlay.stalledFor(now) / 1000 +
+                    " s, seeking there so LMS streams it again");
+            host.seek(status.time);
+            return;
+        }
+        long wait = stalledPlay.msUntilCheck(now);
+        if (wait >= 0) {
+            handler.postDelayed(stalledCheck, wait + 100);
         }
     }
 
