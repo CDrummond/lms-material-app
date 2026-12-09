@@ -10,6 +10,8 @@ import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
 
 import org.json.JSONObject;
 
+import java.util.Set;
+
 /** Saves and restores the playback position when Android Auto disconnects and reconnects. */
 final class AndroidAutoResumeController {
     static final String STATE_PREF_KEY = "auto_resume_state";
@@ -27,6 +29,14 @@ final class AndroidAutoResumeController {
         void resume(CarResume state, boolean playing);
         void playCurrent();
         void requestStatus(String player);
+        String localPlayerId();
+        // The last address at which LMS showed the phone's player while the phone had it (see
+        // PlayerReconnectWait.isStale)
+        String phoneHost();
+        Set<String> localAddresses();
+        // Show buffering until the player is heard (see AudibleCheck); played: the resume's play was sent
+        void startAudibleCheck(String player, boolean played);
+        void stopAudibleCheck();
     }
 
     private final Handler handler;
@@ -146,6 +156,9 @@ final class AndroidAutoResumeController {
             }
             return;
         }
+        if (waitForStaleConnection(saved, state.ipPort)) {
+            return;
+        }
         clear("playing from " + Utils.timeStr(saved.time));
         host.resume(saved, state.playing);
     }
@@ -163,6 +176,7 @@ final class AndroidAutoResumeController {
         check.clearPlay();
         waitLogged = false;
         handler.removeCallbacks(reconnectCheck);
+        host.stopAudibleCheck();
     }
 
     // The phone's network changed; last is the phone's own player's last status (null if unknown or another
@@ -184,8 +198,9 @@ final class AndroidAutoResumeController {
         if (wait > 0) {
             if (!waited) {
                 Utils.debug("Waiting up to " + (wait / 1000) + " s for " + saved.player +
-                        " to reconnect after the network change before resuming");
+                        " to reconnect before resuming");
                 waitLogged = true;
+                host.startAudibleCheck(saved.player, false);
             }
             handler.removeCallbacks(reconnectCheck);
             handler.postDelayed(reconnectCheck, Math.min(wait, RECONNECT_POLL_MS));
@@ -199,6 +214,24 @@ final class AndroidAutoResumeController {
                     : "Resuming: " + saved.player + " didn't reconnect in time");
         }
         return false;
+    }
+
+    // When Android Auto starts this app as the car connects, after the phone has already left its WiFi, no network
+    // change is seen and waitForReconnect doesn't wait, while LMS may still show the phone's player on the old
+    // address: a play would go to that dead connection. So a connection at an address this phone had but no longer
+    // has is waited out the same way. Main thread.
+    private boolean waitForStaleConnection(CarResume saved, String ipPort) {
+        if (!saved.player.equals(host.localPlayerId()) ||
+                !PlayerReconnectWait.isStale(ipPort, host.phoneHost(), host.localAddresses()) ||
+                !reconnectWait.staleConnection(saved.player, ipPort, SystemClock.elapsedRealtime())) {
+            return false;
+        }
+        Utils.debug("LMS shows " + saved.player + " at " + ipPort + ", an address this phone no longer has");
+        check.keepPlay(); // resumed once it reconnects or the wait is over (checkReconnect)
+        if (!waitForReconnect(saved)) {
+            check(false);
+        }
+        return true;
     }
 
     // While a resume waits for the player to reconnect: read its status (the new connection may not be pushed),
@@ -280,6 +313,10 @@ final class AndroidAutoResumeController {
 
         boolean playPending() {
             return play;
+        }
+
+        void keepPlay() {
+            play = true;
         }
     }
 }

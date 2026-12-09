@@ -41,11 +41,19 @@ public class AndroidAutoResumeControllerTest {
         public int cancelCount() { return cancelled; }
         public void execute(Runnable job) { jobs.add(job); }
         public JSONObject readStatus(String player) throws Exception {
-            return statusUnavailable ? null : new JSONObject("{\"result\":{\"mode\":\"" + mode + "\",\"time\":65,\"playlist_cur_index\":3,\"playlist_loop\":[{\"id\":42}]}}");
+            return statusUnavailable ? null : new JSONObject("{\"result\":{\"mode\":\"" + mode + "\",\"time\":65,\"playlist_cur_index\":3," + (null==statusIp ? "" : "\"player_ip\":\"" + statusIp + "\",") + "\"playlist_loop\":[{\"id\":42}]}}");
         }
         public void resume(CarResume state, boolean playing) { resumed++; }
         public void playCurrent() { played++; }
         public void requestStatus(String player) { statusRequests++; }
+        String phoneHost, statusIp;
+        java.util.Set<String> addresses = new java.util.HashSet<>();
+        int audibleChecks;
+        public String localPlayerId() { return "phone"; }
+        public String phoneHost() { return phoneHost; }
+        public java.util.Set<String> localAddresses() { return addresses; }
+        public void startAudibleCheck(String player, boolean played) { audibleChecks++; }
+        public void stopAudibleCheck() { }
         void next() { jobs.remove().run(); shadowOf(Looper.getMainLooper()).idle(); }
     }
 
@@ -175,6 +183,41 @@ public class AndroidAutoResumeControllerTest {
         controller.networkChanged(null);
         controller.load(); host.next();
         host.next();
+        assertEquals(1, host.resumed);
+    }
+
+    @Test public void resumeWaitsOutAConnectionAtAnAddressThePhoneNoLongerHas() {
+        Host host = new Host();
+        host.phoneHost = "192.168.1.30";          // LMS saw the player at home
+        host.addresses.add("192.0.0.8");          // now on mobile data
+        host.statusIp = "192.168.1.30:52246";     // LMS still shows the home connection
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next();
+        host.next(); // status read: stale connection, waits
+        assertEquals(0, host.resumed);
+        assertEquals(1, host.audibleChecks);
+        assertTrue(host.jobs.isEmpty());
+        host.status.ipPort = "192.0.0.8:40000";   // reconnected
+        host.statusIp = host.status.ipPort;
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
+        assertEquals(1, host.statusRequests);
+        controller.status(host.status);           // the status read shows the new connection
+        host.next();
+        assertEquals(1, host.resumed);
+    }
+
+    @Test public void aStaleConnectionTheWaitGaveUpOnIsNotWaitedForAgain() {
+        Host host = new Host();
+        host.phoneHost = "192.168.1.30";
+        host.addresses.add("192.0.0.8");
+        host.statusIp = "192.168.1.30:52246";
+        host.status.ipPort = host.statusIp;
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next();
+        host.next();
+        assertEquals(0, host.resumed);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(PlayerReconnectWait.WAIT_MS / 1000));
+        host.next(); // the wait is over: resumes anyway
         assertEquals(1, host.resumed);
     }
 }

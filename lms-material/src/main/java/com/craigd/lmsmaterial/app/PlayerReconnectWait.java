@@ -10,12 +10,18 @@ package com.craigd.lmsmaterial.app;
 
 import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
 
+import java.util.Set;
+
 /**
  * After the phone changes networks (e.g. home WiFi -> the wireless Android Auto adapter's, as the car starts), the
  * phone's player connects to LMS again, but LMS keeps showing it connected over the dead connection until then, and
  * a play sent meanwhile is lost: LMS shows the track playing, the player never got it, silence. So a car resume
  * waits until LMS's status shows the player on a new connection (player_ip, address:port), for up to WAIT_MS after
  * the last network change. Thread safe.
+ *
+ * The network change may also have come before this app was running (Android Auto starts it as the car connects),
+ * so the connection from before it isn't known. Then a connection LMS shows at an address this phone had (on the
+ * home WiFi) but no longer has is taken as dead the same way (isStale, staleConnection).
  */
 final class PlayerReconnectWait {
     static final long WAIT_MS = 20000;
@@ -24,6 +30,7 @@ final class PlayerReconnectWait {
     private String ipPort; // the connection the player had before the network change
     private long changedAt; // the last network change of a burst, 0 = none
     private boolean reconnected; // how the last wait ended: reconnected, or it was over
+    private String gaveUpOn; // a connection taken as dead that the player didn't leave in time
 
     /** The phone's network changed; last is the phone's player's last status, if known. */
     synchronized void networkChanged(PlayerStatus last, long now) {
@@ -52,6 +59,7 @@ final class PlayerReconnectWait {
             return 0;
         }
         if (now - changedAt >= WAIT_MS) {
+            gaveUpOn = ipPort;
             clear();
             return 0;
         }
@@ -69,6 +77,42 @@ final class PlayerReconnectWait {
     /** Whether the last wait ended with the player on a new connection (else it gave up). */
     synchronized boolean reconnected() {
         return reconnected;
+    }
+
+    /**
+     * Whether LMS's connection to the phone's player (address:port) is at an address of this phone that it no longer
+     * has: phoneHost is the last address at which LMS showed the player while the phone had it, addresses the
+     * phone's addresses now. Not for addresses that were never the phone's own, e.g. the LMS server's when the phone
+     * comes through a VPN to it, or a router's or a container network's in front of LMS.
+     */
+    static boolean isStale(String ipPort, String phoneHost, Set<String> addresses) {
+        if (null==ipPort || null==phoneHost || null==addresses) {
+            return false;
+        }
+        String host = host(ipPort);
+        return host.equals(phoneHost) && !addresses.contains(host);
+    }
+
+    static String host(String ipPort) {
+        int colon = ipPort.lastIndexOf(':');
+        return colon > 0 ? ipPort.substring(0, colon) : ipPort;
+    }
+
+    /**
+     * The phone's player is on a dead connection (isStale), whatever this app saw of a network change: wait for a
+     * new one, as after a network change. Returns false (no wait) if a wait already gave up on this connection.
+     */
+    synchronized boolean staleConnection(String playerId, String playerIpPort, long now) {
+        if (null==playerId || null==playerIpPort || playerIpPort.equals(gaveUpOn)) {
+            return false;
+        }
+        if (!(0!=changedAt && playerId.equals(player) && now - changedAt < WAIT_MS)) {
+            changedAt = now;
+            player = playerId;
+            ipPort = playerIpPort;
+            reconnected = false;
+        }
+        return true;
     }
 
     synchronized boolean waitingFor(String playerId, long now) {
