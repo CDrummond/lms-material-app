@@ -15,6 +15,8 @@ import java.util.Set;
 /** Saves and restores the playback position when Android Auto disconnects and reconnects. */
 final class AndroidAutoResumeController {
     static final String STATE_PREF_KEY = "auto_resume_state";
+    // The last address at which LMS showed the phone's player while the phone had it (see PlayerReconnectWait.isStale)
+    static final String PHONE_IP_PREF_KEY = "local_player_phone_ip";
 
     interface Host {
         SharedPreferences preferences();
@@ -30,9 +32,6 @@ final class AndroidAutoResumeController {
         void playCurrent();
         void requestStatus(String player);
         String localPlayerId();
-        // The last address at which LMS showed the phone's player while the phone had it (see
-        // PlayerReconnectWait.isStale)
-        String phoneHost();
         Set<String> localAddresses();
         // Show buffering until the player is heard (see AudibleCheck); played: the resume's play was sent
         void startAudibleCheck(String player, boolean played);
@@ -47,6 +46,8 @@ final class AndroidAutoResumeController {
     private final PlayerReconnectWait reconnectWait = new PlayerReconnectWait();
     private final Runnable reconnectCheck = this::checkReconnect;
     private boolean waitLogged;
+    private String phoneHostChecked; // guarded by phoneHostLock
+    private final Object phoneHostLock = new Object();
 
     AndroidAutoResumeController(Handler handler, Host host) {
         this.handler = handler;
@@ -179,6 +180,26 @@ final class AndroidAutoResumeController {
         host.stopAudibleCheck();
     }
 
+    // Remember the address at which LMS shows the phone's player while the phone has it (see
+    // PlayerReconnectWait.isStale). Any thread.
+    void statusSeen(PlayerStatus status) {
+        if (null==status || null==status.ipPort || null==status.id) {
+            return;
+        }
+        String phoneHost = PlayerReconnectWait.host(status.ipPort);
+        synchronized (phoneHostLock) {
+            if (phoneHost.equals(phoneHostChecked) || !status.id.equals(host.localPlayerId())) {
+                return;
+            }
+            phoneHostChecked = phoneHost;
+        }
+        SharedPreferences prefs = host.preferences();
+        if (host.localAddresses().contains(phoneHost) && !phoneHost.equals(prefs.getString(PHONE_IP_PREF_KEY, null))) {
+            Utils.debug("LMS shows " + status.id + " at this phone's address " + phoneHost);
+            prefs.edit().putString(PHONE_IP_PREF_KEY, phoneHost).apply();
+        }
+    }
+
     // The phone's network changed; last is the phone's own player's last status (null if unknown or another
     // player's): only that player loses its connection to LMS with the phone's network.
     void networkChanged(PlayerStatus last) {
@@ -222,7 +243,8 @@ final class AndroidAutoResumeController {
     // has is waited out the same way. Main thread.
     private boolean waitForStaleConnection(CarResume saved, String ipPort) {
         if (!saved.player.equals(host.localPlayerId()) ||
-                !PlayerReconnectWait.isStale(ipPort, host.phoneHost(), host.localAddresses()) ||
+                !PlayerReconnectWait.isStale(ipPort, host.preferences().getString(PHONE_IP_PREF_KEY, null),
+                        host.localAddresses()) ||
                 !reconnectWait.staleConnection(saved.player, ipPort, SystemClock.elapsedRealtime())) {
             return false;
         }

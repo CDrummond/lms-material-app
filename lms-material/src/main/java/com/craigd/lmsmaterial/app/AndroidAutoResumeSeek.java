@@ -1,0 +1,38 @@
+// Android Auto contributors: arigit and chrober.
+
+package com.craigd.lmsmaterial.app;
+
+/**
+ * The seek to a saved position waits while LMS shows the end of the track: right after a (re)start LMS can report
+ * it until the player's first status. For a car resume it doesn't wait for ever: a play lost on a dead connection
+ * (sent right after the phone changed networks) can leave LMS at the end of the track, "playing" in silence, and
+ * only the seek makes it stream again. Other saved positions (Power off, a paused player stopped by LMS as it
+ * reconnected) keep waiting for the next status. Guarded by the caller.
+ */
+final class AndroidAutoResumeSeek {
+    static final long AT_END_MS = 3000;
+
+    private long atEndSince;
+
+    void reset() {
+        atEndSince = 0;
+    }
+
+    /**
+     * LMS shows the end of the track before the seek: how long (ms) to wait still before seeking anyway, 0 to seek
+     * now, or -1 to wait for the next status (not a car resume).
+     */
+    long atEnd(boolean carResume, long now) {
+        if (!carResume) {
+            return -1;
+        }
+        if (0==atEndSince) {
+            atEndSince = now;
+        }
+        return Math.max(0, AT_END_MS - (now - atEndSince));
+    }
+
+    long atEndFor(long now) {
+        return 0==atEndSince ? 0 : now - atEndSince;
+    }
+}

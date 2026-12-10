@@ -46,11 +46,10 @@ public class AndroidAutoResumeControllerTest {
         public void resume(CarResume state, boolean playing) { resumed++; }
         public void playCurrent() { played++; }
         public void requestStatus(String player) { statusRequests++; }
-        String phoneHost, statusIp;
+        String statusIp;
         java.util.Set<String> addresses = new java.util.HashSet<>();
         int audibleChecks;
         public String localPlayerId() { return "phone"; }
-        public String phoneHost() { return phoneHost; }
         public java.util.Set<String> localAddresses() { return addresses; }
         public void startAudibleCheck(String player, boolean played) { audibleChecks++; }
         public void stopAudibleCheck() { }
@@ -188,7 +187,7 @@ public class AndroidAutoResumeControllerTest {
 
     @Test public void resumeWaitsOutAConnectionAtAnAddressThePhoneNoLongerHas() {
         Host host = new Host();
-        host.phoneHost = "192.168.1.30";          // LMS saw the player at home
+        host.prefs.edit().putString(AndroidAutoResumeController.PHONE_IP_PREF_KEY, "192.168.1.30").commit();          // LMS saw the player at home
         host.addresses.add("192.0.0.8");          // now on mobile data
         host.statusIp = "192.168.1.30:52246";     // LMS still shows the home connection
         AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
@@ -208,7 +207,7 @@ public class AndroidAutoResumeControllerTest {
 
     @Test public void aStaleConnectionTheWaitGaveUpOnIsNotWaitedForAgain() {
         Host host = new Host();
-        host.phoneHost = "192.168.1.30";
+        host.prefs.edit().putString(AndroidAutoResumeController.PHONE_IP_PREF_KEY, "192.168.1.30").commit();
         host.addresses.add("192.0.0.8");
         host.statusIp = "192.168.1.30:52246";
         host.status.ipPort = host.statusIp;
@@ -219,5 +218,21 @@ public class AndroidAutoResumeControllerTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(PlayerReconnectWait.WAIT_MS / 1000));
         host.next(); // the wait is over: resumes anyway
         assertEquals(1, host.resumed);
+    }
+
+    @Test public void remembersThePhonesAddressOnlyForItsOwnPlayerAtItsOwnAddress() {
+        Host host = new Host();
+        host.addresses.add("192.168.1.30");
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        PlayerStatus other = new PlayerStatus();
+        other.id = "other"; other.ipPort = "192.168.1.30:40000";
+        controller.statusSeen(other);
+        assertFalse(host.prefs.contains(AndroidAutoResumeController.PHONE_IP_PREF_KEY));
+        host.status.ipPort = "192.168.1.8:40000"; // through the VPN: the server's address, never the phone's
+        controller.statusSeen(host.status);
+        assertFalse(host.prefs.contains(AndroidAutoResumeController.PHONE_IP_PREF_KEY));
+        host.status.ipPort = "192.168.1.30:52246";
+        controller.statusSeen(host.status);
+        assertEquals("192.168.1.30", host.prefs.getString(AndroidAutoResumeController.PHONE_IP_PREF_KEY, null));
     }
 }
