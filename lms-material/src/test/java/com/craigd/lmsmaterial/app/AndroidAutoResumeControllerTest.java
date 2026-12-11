@@ -163,6 +163,52 @@ public class AndroidAutoResumeControllerTest {
         assertEquals(1, host.resumed);
     }
 
+    @Test public void pauseDuringTheReconnectWaitCancelsTheResume() {
+        Host host = new Host();
+        host.status.ipPort = "192.168.1.30:52246";
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.networkChanged(host.status);
+        controller.load(); host.next(); // waits for the reconnect
+        assertTrue(host.jobs.isEmpty());
+        host.cancelled++;                 // Pause
+        host.status.ipPort = "192.0.0.8:40000";
+        controller.status(host.status);   // reconnected
+        host.next();
+        assertEquals(0, host.resumed);
+        assertFalse(host.prefs.contains("auto_resume_state"));
+    }
+
+    @Test public void pauseDuringTheStaleConnectionWaitCancelsTheResume() {
+        Host host = new Host();
+        host.prefs.edit().putString(AndroidAutoResumeController.PHONE_IP_PREF_KEY, "192.168.1.30").commit();
+        host.addresses.add("192.0.0.8");
+        host.statusIp = "192.168.1.30:52246";
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.load(); host.next();
+        host.next(); // status read: stale connection, waits
+        assertTrue(host.jobs.isEmpty());
+        host.cancelled++;                 // Pause
+        host.status.ipPort = "192.0.0.8:40000";
+        host.statusIp = host.status.ipPort;
+        controller.status(host.status);   // reconnected
+        host.next();
+        assertEquals(0, host.resumed);
+        assertFalse(host.prefs.contains("auto_resume_state"));
+    }
+
+    @Test public void playAfterAPauseDuringTheReconnectWaitStillResumes() {
+        Host host = new Host();
+        host.status.ipPort = "192.168.1.30:52246";
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        controller.networkChanged(host.status);
+        controller.load(); host.next();
+        host.cancelled++;                 // Pause
+        controller.check(true);           // then a play from the car
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(PlayerReconnectWait.WAIT_MS / 1000));
+        host.next();
+        assertEquals(1, host.resumed);
+    }
+
     @Test public void playWaitingForTheReconnectResumesWhenTheWaitIsOver() {
         Host host = new Host();
         host.status.ipPort = "192.168.1.30:52246";
@@ -233,6 +279,18 @@ public class AndroidAutoResumeControllerTest {
         assertFalse(host.prefs.contains(AndroidAutoResumeController.PHONE_IP_PREF_KEY));
         host.status.ipPort = "192.168.1.30:52246";
         controller.statusSeen(host.status);
+        assertEquals("192.168.1.30", host.prefs.getString(AndroidAutoResumeController.PHONE_IP_PREF_KEY, null));
+    }
+
+    @Test public void anAddressThePhoneDidNotHaveYetIsCheckedAgain() {
+        Host host = new Host();
+        AndroidAutoResumeController controller = new AndroidAutoResumeController(new Handler(Looper.getMainLooper()), host);
+        host.status.ipPort = "192.168.1.30:52246";
+        controller.statusSeen(host.status);   // before the phone lists its new address
+        assertFalse(host.prefs.contains(AndroidAutoResumeController.PHONE_IP_PREF_KEY));
+        host.addresses.add("192.168.1.30");
+        host.status.ipPort = "192.168.1.30:52247";
+        controller.statusSeen(host.status);   // same address, now the phone's
         assertEquals("192.168.1.30", host.prefs.getString(AndroidAutoResumeController.PHONE_IP_PREF_KEY, null));
     }
 }

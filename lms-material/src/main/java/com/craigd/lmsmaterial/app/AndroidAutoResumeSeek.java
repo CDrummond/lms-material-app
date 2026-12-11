@@ -11,6 +11,7 @@ package com.craigd.lmsmaterial.app;
  */
 final class AndroidAutoResumeSeek {
     static final long AT_END_MS = 3000;
+    static final long TOLERANCE_MS = 3000;
 
     private long atEndSince;
 
@@ -30,6 +31,15 @@ final class AndroidAutoResumeSeek {
             atEndSince = now;
         }
         return Math.max(0, AT_END_MS - (now - atEndSince));
+    }
+
+    /**
+     * Whether to send the seek (ms): LMS is short of the saved position, or, for a car resume only (once atEnd allowed
+     * it), LMS still shows the end of the track. Other saved positions near the end aren't sought to there.
+     */
+    static boolean needed(boolean carResume, long time, long saved, long duration) {
+        return time < saved - TOLERANCE_MS ||
+                (carResume && duration > 0 && time >= duration - StuckTrack.AT_END_MS);
     }
 
     long atEndFor(long now) {

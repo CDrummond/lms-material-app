@@ -3,6 +3,8 @@
 package com.craigd.lmsmaterial.app;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -24,5 +26,18 @@ public class AndroidAutoResumeSeekTest {
         assertEquals(3000, seek.atEndFor(13000));
         seek.reset(); // the seek was sent, or a new position saved
         assertEquals(AndroidAutoResumeSeek.AT_END_MS, seek.atEnd(true, 20000));
+    }
+
+    @Test
+    public void onlyACarResumeSeeksAtTheEndOfTheTrack() {
+        // A 100 s track, saved at 99.9 s, LMS at 100 s: no seek for Power off or a reconnect stop, as before
+        assertFalse(AndroidAutoResumeSeek.needed(false, 100000, 99900, 100000));
+        assertTrue(AndroidAutoResumeSeek.needed(true, 100000, 99900, 100000));
+        // Short of the saved position: always
+        assertTrue(AndroidAutoResumeSeek.needed(false, 1000, 65000, 100000));
+        assertTrue(AndroidAutoResumeSeek.needed(true, 1000, 65000, 100000));
+        // At it (within the tolerance), not at the end: never
+        assertFalse(AndroidAutoResumeSeek.needed(false, 64000, 65000, 100000));
+        assertFalse(AndroidAutoResumeSeek.needed(true, 64000, 65000, 100000));
     }
 }

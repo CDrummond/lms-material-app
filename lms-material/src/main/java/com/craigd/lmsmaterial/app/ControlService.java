@@ -98,7 +98,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     private static final int RATING_REFRESH_MS = 1000;
     private static final int COMMAND_STATUS_REFRESH_MS = 500;
     private static final int PLAY_STATUS_REFRESH_MS = 2000;
-    private static final int RESUME_TOLERANCE_MS = 3000;
     // After a pause sent from here, a status saying "play" may have been read before LMS paused: no resume seek on it
     // (a seek plays in LMS, undoing the pause). The seek waits for the next play.
     private static final int PAUSE_STATUS_STALE_MS = 3000;
@@ -1555,8 +1554,7 @@ public class ControlService extends MediaBrowserServiceCompat {
             }
             carResumeSeek.reset();
             handler.removeCallbacks(resumeEndCheck);
-            if (status.time < resumeTime - RESUME_TOLERANCE_MS ||
-                    (status.duration > 0 && status.time >= status.duration - StuckTrack.AT_END_MS)) {
+            if (AndroidAutoResumeSeek.needed(null!=carResumeSeeking, status.time, resumeTime, status.duration)) {
                 Utils.debug("Resuming " + status.id + " at " + Utils.timeStr(resumeTime));
                 if (null!=carResumeSeeking && carResumeSeeking==carResumeSentFor) {
                     carResumeSent(carResumeSeeking); // the seek after the resume's own play

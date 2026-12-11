@@ -191,10 +191,17 @@ final class AndroidAutoResumeController {
             if (phoneHost.equals(phoneHostChecked) || !status.id.equals(host.localPlayerId())) {
                 return;
             }
+        }
+        // Not (or not yet) one of this phone's addresses: checked again with the next status, as the phone's
+        // addresses can change after LMS already shows the new connection.
+        if (!host.localAddresses().contains(phoneHost)) {
+            return;
+        }
+        synchronized (phoneHostLock) {
             phoneHostChecked = phoneHost;
         }
         SharedPreferences prefs = host.preferences();
-        if (host.localAddresses().contains(phoneHost) && !phoneHost.equals(prefs.getString(PHONE_IP_PREF_KEY, null))) {
+        if (!phoneHost.equals(prefs.getString(PHONE_IP_PREF_KEY, null))) {
             Utils.debug("LMS shows " + status.id + " at this phone's address " + phoneHost);
             prefs.edit().putString(PHONE_IP_PREF_KEY, phoneHost).apply();
         }
@@ -250,6 +257,7 @@ final class AndroidAutoResumeController {
         }
         Utils.debug("LMS shows " + saved.player + " at " + ipPort + ", an address this phone no longer has");
         check.keepPlay(); // resumed once it reconnects or the wait is over (checkReconnect)
+        check.postpone();
         if (!waitForReconnect(saved)) {
             check(false);
         }
@@ -290,12 +298,13 @@ final class AndroidAutoResumeController {
         }
 
         private boolean checking;
+        private boolean postponed; // put off until the player reconnects: a Pause meanwhile still cancels it
         private boolean play;
         private int cancellations;
 
         boolean begin(CarResume resume, boolean requestedPlay, int cancelCount) {
             play |= requestedPlay;
-            if (requestedPlay || !checking) {
+            if (requestedPlay || (!checking && !postponed)) {
                 cancellations = cancelCount;
             }
             if (null==resume || checking) {
@@ -308,6 +317,7 @@ final class AndroidAutoResumeController {
         Outcome finish(CarResume requested, CarResume current, boolean carConnected, int cancelCount,
                        String activePlayer, AndroidAutoCarState.Snapshot state) {
             checking = false;
+            postponed = false;
             boolean requestedPlay = play;
             play = false;
             if (!carConnected) {
@@ -326,11 +336,14 @@ final class AndroidAutoResumeController {
 
         void clearPlay() {
             play = false;
+            postponed = false;
         }
 
-        // A check that begin() allowed is put off (the player is reconnecting): a requested play is kept.
+        // A check that begin() allowed is put off (the player is reconnecting): a requested play is kept, and so is
+        // the cancellation count it started with, so that a Pause during the wait still cancels it.
         void postpone() {
             checking = false;
+            postponed = true;
         }
 
         boolean playPending() {
