@@ -98,7 +98,6 @@ public class ControlService extends MediaBrowserServiceCompat {
     private static final int RATING_REFRESH_MS = 1000;
     private static final int COMMAND_STATUS_REFRESH_MS = 500;
     private static final int PLAY_STATUS_REFRESH_MS = 2000;
-    private static final int RESUME_TOLERANCE_MS = 3000;
     // After a pause sent from here, a status saying "play" may have been read before LMS paused: no resume seek on it
     // (a seek plays in LMS, undoing the pause). The seek waits for the next play.
     private static final int PAUSE_STATUS_STALE_MS = 3000;
@@ -208,6 +207,16 @@ public class ControlService extends MediaBrowserServiceCompat {
     // "Resume after reconnecting": loaded on car connect, played once the player is on if it hasn't moved on since
     // (cleared then either way). Main thread only.
     private AndroidAutoResumeController carResumeController;
+    // LMS can show a car resume as playing well before anything is heard. See AndroidAutoAudible.
+    private AndroidAutoAudible androidAutoAudible;
+    // A car resume's seek held back because LMS shows the end of the track (see AndroidAutoResumeSeek), guarded by
+    // this.
+    private final AndroidAutoResumeSeek carResumeSeek = new AndroidAutoResumeSeek();
+    private final Runnable resumeEndCheck = () -> {
+        if (null!=cometClient && null!=resumePlayer) {
+            cometClient.getPlayerStatus(resumePlayer);
+        }
+    };
     // The car resume whose seek to the saved position (resumePlayer, ...) hasn't happened yet. Guarded by this.
     private CarResume carResumeSeeking;
     private volatile long carResumeSentAt; // elapsedRealtime of the car resume's play or seek
@@ -368,6 +377,15 @@ public class ControlService extends MediaBrowserServiceCompat {
                 startPlayerAvailabilityCheck();
             }
         });
+        androidAutoAudible = new AndroidAutoAudible(handler, new AndroidAutoAudible.Host() {
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public void requestStatus(String player) {
+                if (null!=cometClient) {
+                    cometClient.getPlayerStatus(player);
+                }
+            }
+            @Override public void refreshNowPlaying() { updateMediaSession(); }
+        });
         carResumeController = new AndroidAutoResumeController(handler, new AndroidAutoResumeController.Host() {
             @Override public SharedPreferences preferences() { return prefs; }
             @Override public boolean carConnected() { return carSession.isConnected(); }
@@ -380,6 +398,17 @@ public class ControlService extends MediaBrowserServiceCompat {
             @Override public JSONObject readStatus(String player) throws Exception { return fetchCarStatus(player); }
             @Override public void resume(CarResume state, boolean playing) { finishCarResume(state, playing); }
             @Override public void playCurrent() { ControlService.this.playCurrent(); }
+            @Override public void requestStatus(String player) {
+                if (null!=cometClient) {
+                    cometClient.getPlayerStatus(player);
+                }
+            }
+            @Override public String localPlayerId() { return prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null); }
+            @Override public Set<String> localAddresses() { return MainActivity.getLocalIpAddresses(); }
+            @Override public void startAudibleCheck(String player, boolean played) {
+                androidAutoAudible.start(player, played);
+            }
+            @Override public void stopAudibleCheck() { androidAutoAudible.stop(); }
         });
         androidAutoQueue = new AndroidAutoQueueController(this, handler, new AndroidAutoQueueController.Host() {
             @Override public PlayerStatus status() { return lastStatus; }
@@ -410,6 +439,7 @@ public class ControlService extends MediaBrowserServiceCompat {
                 }
             }
             @Override public void skipTrack() { sendCommand(NEXT_COMMAND); }
+            @Override public void seek(long ms) { sendCommand(new String[]{"time", String.valueOf(ms / 1000.0)}); }
             @Override public void refreshRediscover() {
                 getBrowseExecutor().execute(() -> {
                     if (getBrowseHelper().rediscoverChanged()) {
@@ -783,6 +813,12 @@ public class ControlService extends MediaBrowserServiceCompat {
 
     private void networkConnectivityChanged() {
         Utils.debug("");
+        PlayerStatus last;
+        synchronized (this) {
+            last = lastStatus;
+        }
+        String localPlayer = prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null);
+        carResumeController.networkChanged(null!=last && null!=localPlayer && localPlayer.equals(last.id) ? last : null);
         resetBrowseHelper();
         if (Utils.isNetworkConnected(this)) {
             cometClient.setPlayer(MainActivity.activePlayer);
@@ -804,8 +840,10 @@ public class ControlService extends MediaBrowserServiceCompat {
             playingSeenAt = SystemClock.elapsedRealtime();
         }
         checkStoppedWhilePaused(status);
+        carResumeController.statusSeen(status);
         if (null!=status) {
             carResumeGuard.status(status.id, status.mode);
+            androidAutoAudible.status(status);
         }
         lastStatus = status;
         checkResumePosition(status);
@@ -852,6 +890,9 @@ public class ControlService extends MediaBrowserServiceCompat {
         }
         int state = "play".equals(lastStatus.mode) ? PlaybackStateCompat.STATE_PLAYING :
                 ("pause".equals(lastStatus.mode) ? PlaybackStateCompat.STATE_PAUSED : PlaybackStateCompat.STATE_STOPPED);
+        if (androidAutoAudible.active(lastStatus.id)) {
+            state = PlaybackStateCompat.STATE_BUFFERING; // not heard yet (see AndroidAutoAudible)
+        }
         PlaybackStateCompat playbackState = playbackStateBuilder(state, displayTime(lastStatus),
                 PlaybackStateCompat.STATE_PLAYING==state ? 1.0f : 0f).build();
 
@@ -1078,12 +1119,14 @@ public class ControlService extends MediaBrowserServiceCompat {
         }
         if (PAUSE_COMMAND == command) {
             pauseSentAt = SystemClock.elapsedRealtime();
+            androidAutoAudible.stop();
         } else if (PLAY_COMMAND == command || NEXT_COMMAND == command || PREV_COMMAND == command ||
                 POWER_ON_COMMAND == command || "time".equals(command[0]) ||
                 ("playlist".equals(command[0]) && "index".equals(command[1]))) {
             carResumeGuard.cancel("playback started from here");
         }
         if (POWER_OFF_COMMAND == command) {
+            androidAutoAudible.stop();
             powerOffSentAt = SystemClock.elapsedRealtime();
         }
         rpc.sendMessage(MainActivity.activePlayer, command);
@@ -1245,6 +1288,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     // A new play for the active player, taken when it arrives. Main thread only.
     private PlayRequests.Request newPlayRequest() {
         carResumeGuard.cancel("a play arrived");
+        androidAutoAudible.stop();
         return playRequests.next(MainActivity.activePlayer);
     }
 
@@ -1451,6 +1495,7 @@ public class ControlService extends MediaBrowserServiceCompat {
         resumePlayer = playerId;
         resumeTrackId = trackId;
         resumeTime = time;
+        carResumeSeek.reset();
     }
 
     // LMS can't seek a stopped player, so until it plays again show the saved position rather than 0:00.
@@ -1488,14 +1533,28 @@ public class ControlService extends MediaBrowserServiceCompat {
             if (status.duration > 0 && status.time >= status.duration - StuckTrack.AT_END_MS &&
                     resumeTime < status.duration - StuckTrack.AT_END_MS) {
                 // Right after a (re)start LMS can report the end of the track until the player's first status:
-                // that would skip the seek. Wait for the next one.
-                return;
+                // that would skip the seek. Wait for the next one (for a car resume not for ever, see
+                // AndroidAutoResumeSeek).
+                long now = SystemClock.elapsedRealtime();
+                long wait = carResumeSeek.atEnd(null!=carResumeSeeking, now);
+                if (wait < 0) {
+                    return;
+                }
+                if (wait > 0) {
+                    handler.removeCallbacks(resumeEndCheck);
+                    handler.postDelayed(resumeEndCheck, wait + 100);
+                    return;
+                }
+                Utils.debug("LMS still shows the end of the track " + carResumeSeek.atEndFor(now) / 1000 +
+                        " s after the resume: seeking now");
             }
             if (0!=pauseSentAt && SystemClock.elapsedRealtime() - pauseSentAt < PAUSE_STATUS_STALE_MS) {
                 Utils.debug("Paused just now, not seeking to " + Utils.timeStr(resumeTime) + " yet");
                 return;
             }
-            if (status.time < resumeTime - RESUME_TOLERANCE_MS) {
+            carResumeSeek.reset();
+            handler.removeCallbacks(resumeEndCheck);
+            if (AndroidAutoResumeSeek.needed(null!=carResumeSeeking, status.time, resumeTime, status.duration)) {
                 Utils.debug("Resuming " + status.id + " at " + Utils.timeStr(resumeTime));
                 if (null!=carResumeSeeking && carResumeSeeking==carResumeSentFor) {
                     carResumeSent(carResumeSeeking); // the seek after the resume's own play
@@ -1648,6 +1707,7 @@ public class ControlService extends MediaBrowserServiceCompat {
     }
 
     private void finishCarResume(CarResume resume, boolean playing) {
+        androidAutoAudible.start(resume.player, true);
         // Seeked to once it plays.
         saveResumePosition(resume.player, resume.trackId, resume.time);
         synchronized (this) {
@@ -1766,6 +1826,7 @@ public class ControlService extends MediaBrowserServiceCompat {
             carSession.disconnected();
             // A play still waiting for the player app would now start on the phone's speaker.
             cancelPendingPlay("car disconnected");
+            androidAutoAudible.stop();
             boolean dropped = dropCarResumeSeek();
             if (!dropped && carResumeSentJustNow()) {
                 dropped = keepCarResumeState();

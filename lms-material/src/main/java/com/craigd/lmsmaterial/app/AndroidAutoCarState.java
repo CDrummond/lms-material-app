@@ -16,6 +16,7 @@ final class AndroidAutoCarState {
         int index = -1;
         long trackId;
         long time;
+        String ipPort; // the player's connection to LMS (player_ip), null if not shown
     }
 
     static Snapshot snapshot(StatusReader reader) {
@@ -31,6 +32,8 @@ final class AndroidAutoCarState {
                 JSONArray loop = result.optJSONArray("playlist_loop");
                 JSONObject track = null==loop ? null : loop.optJSONObject(0);
                 state.trackId = null==track ? 0 : track.optLong("id", 0);
+                String ip = result.optString("player_ip", "");
+                state.ipPort = Utils.isEmpty(ip) ? null : ip;
             }
         } catch (Exception e) {
             Utils.debug("Failed to read the status: " + e.getMessage());
