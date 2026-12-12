@@ -7,6 +7,26 @@
 
 package com.craigd.lmsmaterial.app;
 
+import com.craigd.lmsmaterial.app.auto.AndroidAutoAudible;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoBrowseCommands;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoConnection;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoPlayerStartup;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoQueue;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoQueueController;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoRefresh;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoResumeController;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoResumeGuard;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoResumeSeek;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoSession;
+import com.craigd.lmsmaterial.app.auto.AutoTabOrder;
+import com.craigd.lmsmaterial.app.auto.CarResume;
+import com.craigd.lmsmaterial.app.auto.LmsBrowseHelper;
+import com.craigd.lmsmaterial.app.auto.PlayRequests;
+import com.craigd.lmsmaterial.app.auto.PlayerAvailability;
+import com.craigd.lmsmaterial.app.auto.Ratings;
+import com.craigd.lmsmaterial.app.auto.ReconnectStop;
+import com.craigd.lmsmaterial.app.auto.StuckTrack;
+
 import static com.craigd.lmsmaterial.app.MainActivity.LMS_PASSWORD_KEY;
 import static com.craigd.lmsmaterial.app.MainActivity.LMS_USERNAME_KEY;
 
@@ -17,7 +37,6 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -29,7 +48,6 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.media.AudioManager;
-import android.media.MediaMetadata;
 import android.net.ConnectivityManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -38,20 +56,25 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Message;
 import android.os.Messenger;
+import android.os.SystemClock;
+import android.support.v4.media.MediaBrowserCompat;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
 import android.telephony.PhoneStateListener;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
+import android.view.KeyEvent;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
+import androidx.media.MediaBrowserServiceCompat;
 import androidx.media.VolumeProviderCompat;
 import androidx.media.app.NotificationCompat.MediaStyle;
 import androidx.media.session.MediaButtonReceiver;
@@ -61,6 +84,7 @@ import com.craigd.lmsmaterial.app.cometd.CometClient;
 import com.craigd.lmsmaterial.app.cometd.PlayerStatus;
 
 import org.eclipse.jetty.util.B64Code;
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -68,10 +92,14 @@ import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.net.URL;
 import java.net.URLConnection;
-import java.util.concurrent.Executor;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 
-public class ControlService extends Service {
+public class ControlService extends MediaBrowserServiceCompat {
     public static final String NO_NOTIFICATION = "none";
     public static final String BASIC_NOTIFICATION = "basic";
     public static final String FULL_NOTIFICATION = "full";
@@ -85,15 +113,44 @@ public class ControlService extends Service {
     public static final int CHECK_COMET_CONNECTION = 3;
     private static final String ACTION_POWER = "power";
     private static final String ACTION_QUIT = "quit";
+    private static final String ACTION_RATE = "rate";
+    private static final String ACTION_SHUFFLE = "shuffle";
+    private static final int RATING_REFRESH_MS = 1000;
+    private static final int COMMAND_STATUS_REFRESH_MS = 500;
+    private static final int PLAY_STATUS_REFRESH_MS = 2000;
+    // After a pause sent from here, a status saying "play" may have been read before LMS paused: no resume seek on it
+    // (a seek plays in LMS, undoing the pause). The seek waits for the next play.
+    private static final int PAUSE_STATUS_STALE_MS = 3000;
+    private static final int POWER_OFF_STOP_MS = 15000; // a stop this soon after a Power off from here is its result
+    // A car disconnect this soon after the car resume sent its play or seek: LMS may still be buffering it, and it
+    // ignores a pause then. Checked after the disconnect, until the player is seen paused
+    // or stopped, or playback is started from here.
+    private static final int CAR_RESUME_RACE_MS = 5000;
     private static final int MSG_ID = 1;
+    private static final int COVER_TIMEOUT_MS = 10000;
+    private static final int PLAYER_AVAILABILITY_RETRY_MS = 1000;
+    private static final int PLAYER_AVAILABILITY_TIMEOUT_MS = 15000;
+    private static final int RESTRICTED_PLAYER_RETRY_MS = 5000;
+    private static final String ANDROID_AUTO_PKG = "com.google.android.projection.gearhead";
+    // On car connect, restart the player app if the default player is not connected after this long...
+    private static final int PLAYER_RESTART_MS = 10000;
+    // ...but only this many times.
+    private static final int MAX_PLAYER_RESTARTS = 5;
+    // Time for the player app to close its connection before it is started again.
+    private static final int PLAYER_RESTART_DELAY_MS = 1500;
+    // After switching this phone's player on, restart the player app if it isn't on after this long.
+    private static final int POWER_ON_CHECK_MS = 3000;
+    // Android Auto reports only single taps on custom actions, so two taps this close together
+    // on the rating button count as a double tap, which resets the rating to unrated.
+    private static final long RATE_DOUBLE_TAP_MS = 400;
     private static final String[] PREV_COMMAND = {"button", "jump_rew"};
     private static final String[] PLAY_COMMAND = {"play"};
     private static final String[] PAUSE_COMMAND = {"pause", "1"};
     private static final String[] NEXT_COMMAND = {"playlist", "index", "+1"};
-    private static final String[] TOGGLE_PLAY_PAUSE_COMMAND = {"pause"};
     private static String[] decVolumeCommand = {"mixer", "volume", "-5"};
     private static String[] incVolumeCommand = {"mixer", "volume", "+5"};
-    private static final String[] POWER_COMMAND = {"power"};
+    private static final String[] POWER_ON_COMMAND = {"power", "1"};
+    private static final String[] POWER_OFF_COMMAND = {"power", "0"};
     public static final String NOTIFICATION_CHANNEL_ID = "lms_control_service";
     private static final int MAX_COVER_SIZE = 512;
 
@@ -118,23 +175,125 @@ public class ControlService extends Service {
     private NotificationManagerCompat notificationManager;
     private MediaSessionCompat mediaSession;
     MediaSessionCompat.Callback mediaSessionCallback;
-    private PlaybackStateCompat playbackState;
     private VolumeProviderCompat volumeProvider;
     private Boolean lastUseHardwareVolume;
     private String notificationType = NO_NOTIFICATION;
     private CometClient cometClient = null;
     private SharedPreferences prefs = null;
     private PlayerStatus lastStatus;
-    private String currentCover = null;
-    private Bitmap currentBitmap = null;
-    private Bitmap fallbackBitmap = null;
     private Handler handler;
-    private Executor executor= null;
     private ConnectionChangeListener connectionChangeListener;
     private final Messenger messenger = new Messenger(new IncomingHandler(this));
-    // Android 12+ refused to start this service in the foreground: Android restarted it in the background (it is
-    // sticky) after the app crashed.
     private boolean foregroundRefused;
+    private LmsBrowseHelper browseHelper;
+    private final AndroidAutoBrowseCommands browseCommands;
+    private ExecutorService browseExecutor;
+    private AndroidAutoConnection androidAutoConnection;
+    private String currentCoverUrl;
+    private Bitmap currentCoverBitmap;
+    private Bitmap fallbackBitmap;
+    private long playerAvailabilityDeadline;
+    private boolean playerWasUnavailable;
+    private final Runnable playerAvailabilityCheck = this::checkPlayerAvailability;
+    private boolean autoPlayerStarted;
+    private final AndroidAutoPlayerStartup androidAutoPlayerStartup;
+    // The player app was started for the player being waited for: switch it on once it connects, and
+    // restart the player app if it doesn't (set on car connect with "Only control default", and by Power)
+    private boolean playerStartPending;
+    // The play to do (on the browse executor) once the started player app's player connects
+    private Runnable playAfterStart;
+    private int playerRestarts;
+    private long nextPlayerRestart;
+    // Plays that may wait (see PlayRequests): numbered and given their player on the main thread as they arrive,
+    // and checked again on the main thread just before they are sent.
+    private final PlayRequests playRequests = new PlayRequests();
+    // The player ID this service last saved as selected: the prefs listener's activePlayerChanged() is for
+    // selections made elsewhere, and would cancel the start or play this selection is part of. Main thread only.
+    private String selectedHere;
+    // A pause sent through this app's media session (Android Auto's screen, a media key, the notification), and
+    // whether it came as a media key; cleared once the player plays again. Tells a pause by the user from the car's
+    // own pause at switch-off (a media key just before the disconnect, or the player app losing audio focus).
+    private long pausedHereAt;
+    private boolean pausedHereByKey;
+    private String pausedHerePlayer;
+    // A media key pause this long before the disconnect was the user's (the car's comes ~0.1 s before it).
+    private static final long KEY_PAUSE_BEFORE_DISCONNECT_MS = 5000;
+    private final AndroidAutoRefresh androidAutoRefresh;
+    // Position saved when Power switched the active player off, if LMS is set to pause it then. A Squeezelite
+    // player disconnects when switched off, so LMS stops it and forgets the position: seek back once it plays again.
+    private String resumePlayer;
+    private long resumeTrackId;
+    private long resumeTime;
+    // "Resume after reconnecting": loaded on car connect, played once the player is on if it hasn't moved on since
+    // (cleared then either way). Main thread only.
+    private AndroidAutoResumeController carResumeController;
+    // LMS can show a car resume as playing well before anything is heard. See AndroidAutoAudible.
+    private AndroidAutoAudible androidAutoAudible;
+    // A car resume's seek held back because LMS shows the end of the track (see AndroidAutoResumeSeek), guarded by
+    // this.
+    private final AndroidAutoResumeSeek carResumeSeek = new AndroidAutoResumeSeek();
+    private final Runnable resumeEndCheck = () -> {
+        if (null!=cometClient && null!=resumePlayer) {
+            cometClient.getPlayerStatus(resumePlayer);
+        }
+    };
+    // The car resume whose seek to the saved position (resumePlayer, ...) hasn't happened yet. Guarded by this.
+    private CarResume carResumeSeeking;
+    private volatile long carResumeSentAt; // elapsedRealtime of the car resume's play or seek
+    private volatile CarResume carResumeSentFor; // the car resume that sent a play (not set for a player already playing)
+    private final AndroidAutoResumeGuard carResumeGuard;
+    private final ReconnectStop reconnectStop = new ReconnectStop(); // guarded by this
+    private volatile long pauseSentAt; // elapsedRealtime of the last pause sent to LMS from here
+    private volatile long powerOffSentAt; // ... and of the last Power off
+    // The player last seen playing, and when (elapsedRealtime, also set when it stops playing): whether it was
+    // playing shortly before the car disconnected.
+    private String playingPlayer;
+    private long playingSeenAt;
+    private final AndroidAutoSession carSession = new AndroidAutoSession();
+    private final Runnable commandStatusRefresh = () -> {
+        if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
+            cometClient.getPlayerStatus(MainActivity.activePlayer);
+        }
+    };
+    private Boolean ratingsSupported = null; // null until checked whether Ratings Light is installed
+    private long lastRateTap = 0;
+    private boolean checkingRatingsSupport = false;
+    private final AndroidAutoQueueController androidAutoQueue;
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (sharedPreferences, key) -> {
+        if (AutoTabOrder.PREF_KEY.equals(key)) {
+            notifyChildrenChanged(LmsBrowseHelper.ROOT_ID);
+        } else if (SettingsActivity.RESUME_ON_CONNECT_PREF_KEY.equals(key)) {
+            if (!sharedPreferences.getBoolean(key, false)) {
+                handler.post(() -> {
+                    carResumeController.clearState();
+                    sharedPreferences.edit().remove(AndroidAutoResumeController.STATE_PREF_KEY).apply();
+                });
+            }
+        } else if (LmsBrowseHelper.SHOW_REDISCOVER_PREF_KEY.equals(key)) {
+            notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID);
+        } else if (LmsBrowseHelper.SHOW_UNPLAYED_PREF_KEY.equals(key)) {
+            notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID);
+            getBrowseHelper().prefetchPlayCounts();
+        } else if (LmsBrowseHelper.ACTIVE_LIBRARY_PREF_KEY.equals(key)) {
+            // Also set from the phone UI (MainActivity syncs the two both ways).
+            getBrowseExecutor().execute(() -> {
+                getBrowseHelper().clearLibraryCaches();
+                handler.post(() -> selectionChanged(false));
+            });
+        } else if (MainActivity.CURRENT_PLAYER_ID_KEY.equals(key)) {
+            String player = sharedPreferences.getString(key, null);
+            if (null!=player && player.equals(selectedHere)) {
+                selectedHere = null;
+            } else {
+                activePlayerChanged();
+            }
+        } else if (SettingsActivity.SINGLE_PLAYER_PREF_KEY.equals(key) || SettingsActivity.DEFAULT_PLAYER_PREF_KEY.equals(key)) {
+            applyPlayerRestriction();
+            startPlayerAvailabilityCheck();
+            updateNotification();
+            notifyChildrenChanged(LmsBrowseHelper.PLAYERS_ID);
+        }
+    };
 
     private static class IncomingHandler extends Handler {
         private final WeakReference<ControlService> serviceRef;
@@ -151,10 +310,15 @@ public class ControlService extends Service {
                 return;
             }
             if (msg.what == ACTIVE_PLAYER && null!=srv.notificationBuilder && null!=srv.notificationManager) {
-                String[] vals = (String[])msg.obj;
+                String[] vals = (String[]) msg.obj;
                 Utils.debug("Set notification player name " + vals[1] + ", id:" + vals[0]);
+                if (!PlayerAvailability.isAllowed(srv.restrictedPlayer(), vals[0], vals[1])) {
+                    Utils.debug("Ignoring non-default player " + vals[0]);
+                    return;
+                }
+                srv.cancelPlayerAvailabilityCheck();
                 srv.notificationBuilder.setContentTitle(vals[1]);
-                if (FULL_NOTIFICATION.equals(srv.notificationType) && null!=srv.cometClient) {
+                if (null!=srv.cometClient) {
                     srv.cometClient.setPlayer(vals[0]);
                     if (!srv.cometClient.isConnected()) {
                         srv.cometClient.connect();
@@ -165,12 +329,14 @@ public class ControlService extends Service {
                 }
                 srv.updateNotification();
             } else if (msg.what == PLAYER_REFRESH && null!=srv.notificationBuilder && null!=srv.notificationManager) {
-                if (FULL_NOTIFICATION.equals(srv.notificationType) && null!=srv.cometClient && !srv.cometClient.isConnected()) {
+                srv.resetBrowseHelper();
+                if (null!=srv.cometClient && !srv.cometClient.isConnected()) {
                     Utils.debug("Connect comet client");
                     srv.cometClient.connect();
                 }
                 srv.createNotification();
-            } else if (msg.what == CHECK_COMET_CONNECTION && null!=srv.cometClient && FULL_NOTIFICATION.equals(srv.notificationType)) {
+            } else if (msg.what == CHECK_COMET_CONNECTION && null!=srv.cometClient) {
+                srv.resetBrowseHelper();
                 srv.cometClient.reconnectIfChanged();
             } else {
                 super.handleMessage(msg);
@@ -198,182 +364,624 @@ public class ControlService extends Service {
 
     public ControlService() {
         handler = new Handler(Looper.getMainLooper());
+        browseCommands = new AndroidAutoBrowseCommands(handler, new AndroidAutoBrowseCommands.Host() {
+            @Override public LmsBrowseHelper browse() { return getBrowseHelper(); }
+            @Override public void execute(Runnable task) { getBrowseExecutor().execute(task); }
+            @Override public void selectionChanged(boolean player) { ControlService.this.selectionChanged(player); }
+            @Override public void clearResume(String reason) { carResumeController.clear(reason); }
+            @Override public PlayRequests.Request newPlayRequest() { return ControlService.this.newPlayRequest(); }
+            @Override public boolean playWanted(PlayRequests.Request request) {
+                return playRequests.isWanted(request, MainActivity.activePlayer);
+            }
+            @Override public void switchOnForPlay(PlayRequests.Request request, Runnable task) {
+                ControlService.this.switchOnForPlay(request, task);
+            }
+            @Override public void playbackRequested() { ControlService.this.playbackRequested(); }
+            @Override public void refreshStatus() { commandStatusRefresh.run(); }
+            @Override public void playDefault() { playOnPlayer(() -> sendCommand(PLAY_COMMAND)); }
+        });
+        androidAutoPlayerStartup = new AndroidAutoPlayerStartup(handler, new AndroidAutoPlayerStartup.Host() {
+            @Override public void execute(Runnable job) { getBrowseExecutor().execute(job); }
+            @Override public List<PlayerAvailability.Player> fetchPlayers() { return ControlService.this.fetchPlayers(); }
+            @Override public String defaultPlayer() { return prefs.getString(SettingsActivity.DEFAULT_PLAYER_PREF_KEY, null); }
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public String localPlayerId() { return prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null); }
+            @Override public Set<String> localAddresses() { return MainActivity.getLocalIpAddresses(); }
+            @Override public boolean playerStarted() { return autoPlayerStarted; }
+            @Override public boolean hasPlayerApp() { return ControlService.this.hasPlayerApp(); }
+            @Override public void usePlayer(PlayerAvailability.Player player, boolean switchOn) {
+                useAutoPlayer(player, switchOn);
+            }
+            @Override public void noPlayer() {
+                Utils.debug("No connected player for Android Auto");
+                startPlayerAvailabilityCheck();
+            }
+        });
+        androidAutoAudible = new AndroidAutoAudible(handler, new AndroidAutoAudible.Host() {
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public void requestStatus(String player) {
+                if (null!=cometClient) {
+                    cometClient.getPlayerStatus(player);
+                }
+            }
+            @Override public void refreshNowPlaying() { updateMediaSession(); }
+        });
+        carResumeController = new AndroidAutoResumeController(handler, new AndroidAutoResumeController.Host() {
+            @Override public SharedPreferences preferences() { return prefs; }
+            @Override public boolean carConnected() { return carSession.isConnected(); }
+            @Override public boolean carStateKnown() { return carSession.isStateKnown(); }
+            @Override public boolean carStateConnected() { return carSession.isStateConnected(); }
+            @Override public PlayerStatus lastStatus() { return lastStatus; }
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public int cancelCount() { return playRequests.cancelCount(); }
+            @Override public void execute(Runnable job) { getBrowseExecutor().execute(job); }
+            @Override public JSONObject readStatus(String player) throws Exception { return fetchCarStatus(player); }
+            @Override public void resume(CarResume state, boolean playing) { finishCarResume(state, playing); }
+            @Override public void playCurrent() { ControlService.this.playCurrent(); }
+            @Override public void requestStatus(String player) {
+                if (null!=cometClient) {
+                    cometClient.getPlayerStatus(player);
+                }
+            }
+            @Override public String localPlayerId() { return prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null); }
+            @Override public Set<String> localAddresses() { return MainActivity.getLocalIpAddresses(); }
+            @Override public void startAudibleCheck(String player, boolean played) {
+                androidAutoAudible.start(player, played);
+            }
+            @Override public void stopAudibleCheck() { androidAutoAudible.stop(); }
+        });
+        androidAutoQueue = new AndroidAutoQueueController(this, handler, new AndroidAutoQueueController.Host() {
+            @Override public PlayerStatus status() { return lastStatus; }
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public MediaSessionCompat session() { return mediaSession; }
+            @Override public void execute(Runnable job) { getBrowseExecutor().execute(job); }
+            @Override public void load(AndroidAutoQueue.Result result, String player, int current) throws Exception {
+                if (null==rpc) {
+                    rpc = new JsonRpc(getApplicationContext());
+                }
+                AndroidAutoQueue.load(result, getApplicationContext(), rpc, player, current);
+            }
+        });
+        androidAutoRefresh = new AndroidAutoRefresh(handler, new AndroidAutoRefresh.Host() {
+            @Override public boolean carConnected() {
+                return carSession.isConnected();
+            }
+            @Override public void refreshStatus() {
+                if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
+                    cometClient.getPlayerStatus(MainActivity.activePlayer);
+                }
+            }
+            @Override public String activePlayer() { return MainActivity.activePlayer; }
+            @Override public void requestStatus(String reason) {
+                if (null!=cometClient && !Utils.isEmpty(MainActivity.activePlayer)) {
+                    Utils.debug("Re-reading the status: " + reason);
+                    cometClient.getPlayerStatus(MainActivity.activePlayer);
+                }
+            }
+            @Override public void skipTrack() { sendCommand(NEXT_COMMAND); }
+            @Override public void seek(long ms) { sendCommand(new String[]{"time", String.valueOf(ms / 1000.0)}); }
+            @Override public void refreshRediscover() {
+                getBrowseExecutor().execute(() -> {
+                    if (getBrowseHelper().rediscoverChanged()) {
+                        handler.post(() -> {
+                            notifyChildrenChanged(LmsBrowseHelper.ALBUMS_REDISCOVER_ID);
+                            notifyChildrenChanged(LmsBrowseHelper.RELEASES_GROUP_ID);
+                        });
+                    }
+                });
+            }
+        });
+        carResumeGuard = new AndroidAutoResumeGuard(handler, new AndroidAutoResumeGuard.Host() {
+            @Override public boolean carConnected() {
+                return carSession.isConnected();
+            }
+            @Override public void readMode(String player, AndroidAutoResumeGuard.ModeCallback callback) {
+                if (null==rpc) {
+                    rpc = new JsonRpc(getApplicationContext());
+                }
+                rpc.sendMessage(player, new String[]{"mode", "?"}, response -> {
+                    JSONObject result = null==response ? null : response.optJSONObject("result");
+                    callback.onMode(null==result ? null : result.optString("_mode", null));
+                });
+            }
+            @Override public void pause(String player) {
+                Utils.debug("Playing after the car disconnected right after the resume, pausing " + player);
+                pauseSentAt = SystemClock.elapsedRealtime();
+                rpc.sendMessage(player, PAUSE_COMMAND);
+            }
+        });
+    }
+
+    @Nullable
+    @Override
+    public BrowserRoot onGetRoot(@NonNull String clientPackageName, int clientUid, @Nullable Bundle rootHints) {
+        Bundle extras = new Bundle();
+        extras.putBoolean("android.media.browse.SEARCH_SUPPORTED", true);
+        if (ANDROID_AUTO_PKG.equals(clientPackageName)) {
+            androidAutoConnected();
+        }
+        return new BrowserRoot(LmsBrowseHelper.ROOT_ID, extras);
+    }
+
+    @Override
+    public void onLoadChildren(@NonNull String parentId, @NonNull Result<List<MediaBrowserCompat.MediaItem>> result) {
+        result.detach();
+        getBrowseExecutor().execute(() -> {
+            try {
+                List<MediaBrowserCompat.MediaItem> items = getBrowseHelper().loadChildren(parentId);
+                result.sendResult(items);
+            } catch (Exception e) {
+                Utils.error("Failed to load children for: " + parentId, e);
+                result.sendResult(Collections.emptyList());
+            }
+        });
+    }
+
+    private void selectionChanged(boolean player) {
+        if (player) {
+            if (null!=cometClient) {
+                cometClient.setPlayer(MainActivity.activePlayer);
+                if (!cometClient.isConnected()) {
+                    cometClient.connect();
+                }
+            }
+            updateNotification();
+            notifyChildrenChanged(LmsBrowseHelper.PLAYERS_ID);
+        } else {
+            notifyChildrenChanged(LmsBrowseHelper.LIBRARIES_ID);
+            notifyChildrenChanged(LmsBrowseHelper.ROOT_ID); // tab shows the library's name
+        }
+    }
+
+    @Override
+    public void onSearch(@NonNull String query, Bundle extras, @NonNull Result<List<MediaBrowserCompat.MediaItem>> result) {
+        result.detach();
+        getBrowseExecutor().execute(() -> {
+            try {
+                List<MediaBrowserCompat.MediaItem> items = getBrowseHelper().search(query);
+                result.sendResult(items);
+            } catch (Exception e) {
+                Utils.error("Failed to search: " + query, e);
+                result.sendResult(Collections.emptyList());
+            }
+        });
+    }
+
+    private synchronized LmsBrowseHelper getBrowseHelper() {
+        if (null==browseHelper) {
+            browseHelper = new LmsBrowseHelper(getApplicationContext());
+        }
+        return browseHelper;
+    }
+
+    private synchronized ExecutorService getBrowseExecutor() {
+        if (null==browseExecutor) {
+            browseExecutor = Executors.newSingleThreadExecutor();
+        }
+        return browseExecutor;
+    }
+
+    private synchronized void resetBrowseHelper() {
+        if (null!=browseHelper) {
+            browseHelper.reset();
+        }
+        ratingsSupported = null;
+    }
+
+    // The app that sent the current media session command, e.g. Android Auto or Bluetooth (a car's play button).
+    private String controllerName() {
+        androidx.media.MediaSessionManager.RemoteUserInfo info = controllerInfo();
+        return null==info ? "?" : (info.getPackageName() + " (uid " + info.getUid() + ")");
+    }
+
+    private androidx.media.MediaSessionManager.RemoteUserInfo controllerInfo() {
+        MediaSessionCompat session = mediaSession;
+        if (null==session) {
+            return null;
+        }
+        try {
+            return session.getCurrentControllerInfo();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * The car (or Android Auto) sends play a few seconds after connecting, even with Android Auto's "Start music
+     * automatically" off. With the setting on, every play from Android Auto that soon after the connect is
+     * ignored if it came as a media key: the car can send two (seen 7 s and 11 s after a connect), always as
+     * KEYCODE_MEDIA_PLAY, while a tap on Play on Android Auto's screen calls onPlay directly and still plays.
+     */
+    private boolean isConnectAutoPlay() {
+        if (!prefs.getBoolean(SettingsActivity.IGNORE_CONNECT_PLAY_PREF_KEY, false) ||
+                !carSession.isWithinConnectPlayWindow(SystemClock.elapsedRealtime())) {
+            return false;
+        }
+        androidx.media.MediaSessionManager.RemoteUserInfo info = controllerInfo();
+        return null!=info && ANDROID_AUTO_PKG.equals(info.getPackageName());
+    }
+
+    private synchronized MediaSessionCompat.Callback getMediaSessionCallback() {
+        if (null==mediaSessionCallback) {
+            mediaSessionCallback = new MediaSessionCompat.Callback() {
+                // Media keys (e.g. a car's buttons) arrive here before onPlay/onPause; a tap on Android Auto's
+                // screen calls those directly. Logged to tell the car's own play (after it is switched off and on
+                // with Android Auto still connected) from the driver's.
+                @Override
+                public boolean onMediaButtonEvent(Intent mediaButtonEvent) {
+                    KeyEvent event = mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (null!=event) {
+                        Utils.debug(KeyEvent.keyCodeToString(event.getKeyCode()) + " " +
+                                (KeyEvent.ACTION_DOWN==event.getAction() ? "down" : "up") + ", repeat:" +
+                                event.getRepeatCount() + ", device:" + event.getDeviceId() + ", source:0x" +
+                                Integer.toHexString(event.getSource()) + ", from " + controllerName());
+                    }
+                    if (null!=event && KeyEvent.ACTION_DOWN==event.getAction()) {
+                        carSession.recordMediaKey(event.getKeyCode(), SystemClock.elapsedRealtime());
+                    }
+                    return super.onMediaButtonEvent(mediaButtonEvent);
+                }
+
+                @Override
+                public void onPlay() {
+                    boolean key = carSession.consumeMediaKey(SystemClock.elapsedRealtime(), KeyEvent.KEYCODE_MEDIA_PLAY,
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK);
+                    Utils.debug("from " + controllerName() + (key ? " (media key)" : ""));
+                    if (key && isConnectAutoPlay()) {
+                        Utils.debug("Ignoring play on car connect");
+                        return;
+                    }
+                    playOnPlayer(() -> {
+                        if (carResumeController.hasResume()) {
+                            carResumeController.check(true);
+                        } else {
+                            playCurrent();
+                        }
+                    });
+                }
+
+                @Override
+                public void onPause() {
+                    boolean key = carSession.consumeMediaKey(SystemClock.elapsedRealtime(), KeyEvent.KEYCODE_MEDIA_PAUSE,
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_STOP);
+                    Utils.debug("from " + controllerName() + (key ? " (media key)" : ""));
+                    // Keep the first pause until the player plays again: the car's own pause at switch-off must
+                    // not replace the user's earlier one.
+                    if (0==pausedHereAt || !Utils.isEmpty(MainActivity.activePlayer) &&
+                            !MainActivity.activePlayer.equals(pausedHerePlayer)) {
+                        pausedHereAt = SystemClock.elapsedRealtime();
+                        pausedHereByKey = key;
+                        pausedHerePlayer = MainActivity.activePlayer;
+                    }
+                    cancelPendingPlay("paused");
+                    sendCommand(PAUSE_COMMAND);
+                }
+
+                @Override
+                public void onSkipToNext() {
+                    sendCommand(NEXT_COMMAND);
+                }
+
+                @Override
+                public void onSkipToPrevious() {
+                    sendCommand(PREV_COMMAND);
+                }
+
+                @Override
+                public void onSeekTo(long pos) {
+                    sendCommand(new String[]{"time", Double.toString(pos / 1000.0)});
+                }
+
+                @Override
+                public void onSkipToQueueItem(long id) {
+                    // Queue item IDs are LMS playlist indexes
+                    carResumeController.clear("queue item played");
+                    playOnPlayer(() -> sendCommand(new String[]{"playlist", "index", Long.toString(id)}));
+                }
+
+                @Override
+                public void onPlayFromMediaId(String mediaId, Bundle extras) {
+                    browseCommands.playMediaId(mediaId);
+                }
+
+                @Override
+                public void onPlayFromSearch(String query, Bundle extras) {
+                    browseCommands.playSearch(query);
+                }
+
+                @Override
+                public void onCustomAction(String action, Bundle extras) {
+                    if (ACTION_QUIT.equals(action)) {
+                        quit();
+                    } else if (ACTION_POWER.equals(action)) {
+                        powerPressed();
+                    } else if (ACTION_SHUFFLE.equals(action)) {
+                        // Toggle LMS's shuffle mode (it then lists the queue in the shuffled order; off restores it).
+                        if (null!=lastStatus) {
+                            sendCommand(new String[]{"playlist", "shuffle", 0==lastStatus.shuffle ? "1" : "0"});
+                        }
+                    } else if (ACTION_RATE.equals(action)) {
+                        if (canRate()) {
+                            long now = SystemClock.elapsedRealtime();
+                            boolean doubleTap = now - lastRateTap < RATE_DOUBLE_TAP_MS;
+                            // A third quick tap starts a new cycle rather than another double tap.
+                            lastRateTap = doubleTap ? 0 : now;
+                            setRating(doubleTap ? 0 : Ratings.nextStars(lastStatus.rating));
+                        }
+                    }
+                }
+            };
+        }
+        return mediaSessionCallback;
+    }
+
+    // Playback was started from the browse tree or search, not via sendCommand(): also re-read the status
+    // rather than relying on the CometD push, which can go silent and leave Now Playing on the old track.
+    // LMS may still be loading the tracks after the first read, so read again a bit later.
+    private void playbackRequested() {
+        setBuffering();
+        if (null!=cometClient && !cometClient.isConnected() && Utils.isNetworkConnected(this)) {
+            cometClient.connect();
+        }
+        handler.removeCallbacks(commandStatusRefresh);
+        handler.postDelayed(commandStatusRefresh, COMMAND_STATUS_REFRESH_MS);
+        handler.postDelayed(commandStatusRefresh, PLAY_STATUS_REFRESH_MS);
+    }
+
+    private void setBuffering() {
+        if (null!=mediaSession) {
+            publishedKey = null; // the next status is published whatever it says
+            mediaSession.setPlaybackState(playbackStateBuilder(
+                    PlaybackStateCompat.STATE_BUFFERING, 0, 0f).build());
+        }
+    }
+
+    private PlaybackStateCompat.Builder playbackStateBuilder(int state, long position, float speed) {
+        PlaybackStateCompat.Builder builder = new PlaybackStateCompat.Builder()
+                .setState(state, position, speed)
+                .setActions(PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE
+                        | PlaybackStateCompat.ACTION_SKIP_TO_NEXT | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+                        | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_PLAY_PAUSE
+                        | PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM
+                        | PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID | PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH);
+        if (null!=lastStatus && lastStatus.playlistIndex >= 0 && null!=lastStatus.id && lastStatus.id.equals(MainActivity.activePlayer)) {
+            builder.setActiveQueueItemId(lastStatus.playlistIndex);
+        }
+        // Single rating button that cycles Unrated -> 5..1 stars. (Android Auto's overflow menu
+        // shows only 5 icon-only entries and can't be dismissed, so it is no use as a picker.)
+        if (canRate()) {
+            int rating = lastStatus.rating;
+            builder.addCustomAction(ACTION_RATE, getString(R.string.rating) + " " + Ratings.stars(rating),
+                    ratingIcon(Ratings.roundedStars(rating)));
+        }
+        // Android Auto draws custom action icons in one colour, so the state is shown by the icon's shape.
+        boolean powered = null!=lastStatus && lastStatus.powered && null!=lastStatus.id && lastStatus.id.equals(MainActivity.activePlayer);
+        builder.addCustomAction(ACTION_POWER, getString(R.string.power), powered ? R.drawable.ic_power_on : R.drawable.ic_power_off);
+        if (null!=lastStatus && lastStatus.playlistIndex >= 0 && null!=lastStatus.id && lastStatus.id.equals(MainActivity.activePlayer)) {
+            builder.addCustomAction(ACTION_SHUFFLE, getString(R.string.shuffle),
+                    0==lastStatus.shuffle ? R.drawable.ic_shuffle_off : R.drawable.ic_shuffle);
+        }
+        // In the car Android Auto restarts the app straight away, so Quit would only restart the player app.
+        if (!carSession.isConnected()) {
+            builder.addCustomAction(ACTION_QUIT, getString(R.string.quit), R.drawable.ic_action_quit);
+        }
+        return builder;
+    }
+
+    // The rating button's icon shows the current rating, as Android Auto doesn't display action labels.
+    private static int ratingIcon(int stars) {
+        switch (stars) {
+            case 1: return R.drawable.ic_rating_1;
+            case 2: return R.drawable.ic_rating_2;
+            case 3: return R.drawable.ic_rating_3;
+            case 4: return R.drawable.ic_rating_4;
+            case 5: return R.drawable.ic_rating_5;
+            default: return R.drawable.ic_star_border;
+        }
+    }
+
+    private boolean canRate() {
+        return Boolean.TRUE.equals(ratingsSupported) && null!=lastStatus && lastStatus.trackId > 0 &&
+                null!=lastStatus.id && lastStatus.id.equals(MainActivity.activePlayer);
+    }
+
+    private void checkRatingsSupport() {
+        if (null!=ratingsSupported || checkingRatingsSupport) {
+            return;
+        }
+        checkingRatingsSupport = true;
+        getBrowseExecutor().execute(() -> {
+            // Any failure counts as "not installed" until the next reconnect resets the check, so a
+            // slow or unreachable server doesn't get re-queried (blocking browsing) on every status update.
+            boolean supported = false;
+            try {
+                if (null==rpc) {
+                    rpc = new JsonRpc(getApplicationContext());
+                }
+                JSONObject response = rpc.sendMessageSync("", new String[]{"can", "ratingslight", "setrating", "?"}, 5000);
+                JSONObject result = null==response ? null : response.optJSONObject("result");
+                supported = null!=result && 1 == result.optInt("_can", 0);
+            } catch (Exception e) {
+                Utils.debug("Failed to check for Ratings Light: " + e.getMessage());
+            }
+            boolean value = supported;
+            handler.post(() -> {
+                checkingRatingsSupport = false;
+                ratingsSupported = value;
+                if (value) {
+                    updateMediaSession();
+                }
+            });
+        });
+    }
+
+    private void setRating(int stars) {
+        if (!canRate() || stars < 0 || stars > Ratings.MAX_STARS) {
+            return;
+        }
+        final String player = MainActivity.activePlayer;
+        sendCommand(new String[]{"ratingslight", "setrating", "track_id:" + lastStatus.trackId, "rating:" + stars});
+        // Show the new rating immediately, then re-read the status to pick up what the server stored.
+        lastStatus.rating = stars * 20;
+        updateMediaSession();
+        handler.postDelayed(() -> {
+            if (null!=cometClient && player.equals(MainActivity.activePlayer)) {
+                cometClient.getPlayerStatus(player);
+            }
+        }, RATING_REFRESH_MS);
     }
 
     private void networkConnectivityChanged() {
         Utils.debug("");
-        if (FULL_NOTIFICATION.equals(notificationType)) {
-            if (Utils.isNetworkConnected(this)) {
-                cometClient.setPlayer(MainActivity.activePlayer);
-                cometClient.connect();
-            } else {
-                lastStatus = null;
-                cometClient.disconnect();
-            }
-            updateNotification();
+        PlayerStatus last;
+        synchronized (this) {
+            last = lastStatus;
         }
+        String localPlayer = prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null);
+        carResumeController.networkChanged(null!=last && null!=localPlayer && localPlayer.equals(last.id) ? last : null);
+        resetBrowseHelper();
+        if (Utils.isNetworkConnected(this)) {
+            cometClient.setPlayer(MainActivity.activePlayer);
+            cometClient.connect();
+        } else {
+            lastStatus = null;
+            cometClient.disconnect();
+        }
+        updateNotification();
     }
 
     public synchronized void updatePlayerStatus(PlayerStatus status) {
-        // Sometimes position on first song can be wrong?
+        androidAutoRefresh.statusReceived();
         if (null!=cometClient && cometClient.isConnected() && null!=status && (null==lastStatus || (status.id.equals(lastStatus.id) && !lastStatus.isPlaying && status.isPlaying))) {
             cometClient.getPlayerStatus(status.id);
         }
+        if (null!=status && (status.isPlaying || (null!=lastStatus && lastStatus.isPlaying && status.id.equals(lastStatus.id)))) {
+            playingPlayer = status.id;
+            playingSeenAt = SystemClock.elapsedRealtime();
+        }
+        checkStoppedWhilePaused(status);
+        carResumeController.statusSeen(status);
+        if (null!=status) {
+            carResumeGuard.status(status.id, status.mode);
+            androidAutoAudible.status(status);
+        }
         lastStatus = status;
+        checkResumePosition(status);
+        handler.post(() -> {
+            if (null!=status && status.isPlaying && 0!=pausedHereAt && status.id.equals(pausedHerePlayer) &&
+                    SystemClock.elapsedRealtime() - pausedHereAt > 3000) {
+                pausedHereAt = 0; // playing again
+            }
+            androidAutoRefresh.statusChanged(status);
+        });
+        handler.post(() -> carResumeController.status(status));
         handler.post(this::updateNotification);
+        handler.post(this::updateMediaSession);
     }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        Utils.debug("");
-        if (foregroundRefused) {
-            createNotification(); // the app's window binds, so it's visible: allowed again
-        }
-        return messenger.getBinder();
-    }
+    // What was last published to the media session (see updateMediaSession).
+    private String publishedKey;
+    private long publishedPosition;
+    private long publishedAt;
+    private float publishedSpeed;
+    private static final long POSITION_DRIFT_MS = 2000;
 
-    @Override
-    public boolean onUnbind(Intent intent) {
-        Utils.debug("");
-        return super.onUnbind(intent);
-    }
-
-    @Override
-    public void onCreate() {
-        super.onCreate();
-        Utils.debug("");
-        cometClient = new CometClient(this);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            mediaSession = new MediaSessionCompat(getApplicationContext(), "Lyrion");
-        }
-        startForegroundService();
-    }
-
-    @Override
-    public void onDestroy() {
-        super.onDestroy();
-        Utils.debug("");
-        if (mediaSession != null) {
-            mediaSession.setActive(false);
-            mediaSession.release();
-        }
-        stopForegroundService();
-    }
-
-    private void sendCommand(String[] command) {
-        if (Utils.isEmpty(MainActivity.activePlayer)) {
+    private void updateMediaSession() {
+        if (null==mediaSession) {
             return;
         }
-        if (null == rpc) {
-            rpc = new JsonRpc(getApplicationContext());
+        configurePlaybackVolume();
+        if (null==lastStatus || Utils.isEmpty(lastStatus.id) ||
+                !lastStatus.id.equals(MainActivity.activePlayer)) {
+            publishedKey = null;
+            mediaSession.setPlaybackState(playbackStateBuilder(
+                    PlaybackStateCompat.STATE_NONE, 0, 0f).build());
+            String playerName = Utils.isEmpty(MainActivity.activePlayerName) ?
+                    getString(R.string.no_player) : MainActivity.activePlayerName;
+            mediaSession.setMetadata(new MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE,
+                            getString(R.string.notification_meta_text))
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, playerName)
+                    .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, getFallback())
+                    .putBitmap(MediaMetadataCompat.METADATA_KEY_ART, getFallback())
+                    .build());
+            androidAutoQueue.clear();
+            return;
         }
-        rpc.sendMessage(MainActivity.activePlayer, command);
-        if (FULL_NOTIFICATION.equals(notificationType) && null!=cometClient && !cometClient.isConnected() && Utils.isNetworkConnected(this)) {
-            cometClient.connect();
+        int state = "play".equals(lastStatus.mode) ? PlaybackStateCompat.STATE_PLAYING :
+                ("pause".equals(lastStatus.mode) ? PlaybackStateCompat.STATE_PAUSED : PlaybackStateCompat.STATE_STOPPED);
+        if (androidAutoAudible.active(lastStatus.id)) {
+            state = PlaybackStateCompat.STATE_BUFFERING; // not heard yet (see AndroidAutoAudible)
         }
-    }
+        PlaybackStateCompat playbackState = playbackStateBuilder(state, displayTime(lastStatus),
+                PlaybackStateCompat.STATE_PLAYING==state ? 1.0f : 0f).build();
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null) {
-            String action = intent.getAction();
-            if (PREV_TRACK.equals(action)) {
-                sendCommand(PREV_COMMAND);
-            } else if (PLAY_TRACK.equals(action)) {
-                sendCommand(PLAY_COMMAND);
-            } else if (PAUSE_TRACK.equals(action)) {
-                sendCommand(PAUSE_COMMAND);
-            } else if (NEXT_TRACK.equals(action)) {
-                sendCommand(NEXT_COMMAND);
-            } else if (QUIT_APP.equals(action)) {
-                quit();
+        String coverUrl = lastStatus.cover;
+        boolean coverChanged = (null==coverUrl && null!=currentCoverUrl) ||
+                (null!=coverUrl && !coverUrl.equals(currentCoverUrl));
+        if (coverChanged) {
+            currentCoverUrl = coverUrl;
+            currentCoverBitmap = null;
+            if (!Utils.isEmpty(coverUrl)) {
+                getBrowseExecutor().execute(() -> fetchCoverArt(coverUrl));
             }
         }
-        if (null!=mediaSession) {
-            MediaButtonReceiver.handleIntent(mediaSession, intent);
+
+        MediaMetadataCompat.Builder meta = new MediaMetadataCompat.Builder();
+        if (!Utils.isEmpty(lastStatus.title)) {
+            meta.putString(MediaMetadataCompat.METADATA_KEY_TITLE, lastStatus.title)
+                    .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, lastStatus.title);
         }
-        super.onStartCommand(intent, flags, startId);
-        if (foregroundRefused) {
-            createNotification(); // allowed again once the app is visible
+        checkRatingsSupport();
+        androidAutoQueue.update();
+        androidAutoQueue.updateTitle();
+        // No star text here: Android Auto shows the same subtitle in Now Playing and the split-screen
+        // card, so the rating is shown only by the rating button's icon.
+        String artist = lastStatus.artist;
+        if (!lastStatus.powered) {
+            // Android Auto has no place for other text in Now Playing, so the warning goes in the subtitle.
+            artist = getString(R.string.player_off) + (Utils.isEmpty(artist) ? "" : " · " + artist);
         }
-        if (foregroundRefused) {
-            // Without the notification it shouldn't keep running: the app starts it again when opened.
-            Utils.warn("Not allowed in the foreground, stopping");
-            stopSelf(startId);
-            return START_NOT_STICKY;
+        if (!Utils.isEmpty(artist)) {
+            meta.putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
+                    .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, artist);
         }
-        return START_STICKY;
+        if (!Utils.isEmpty(lastStatus.album)) {
+            meta.putString(MediaMetadataCompat.METADATA_KEY_ALBUM, lastStatus.album);
+        }
+        if (lastStatus.duration > 0) {
+            meta.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, lastStatus.duration);
+        }
+        Bitmap artwork = null==currentCoverBitmap ? getFallback() : currentCoverBitmap;
+        meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_ART, artwork);
+
+        // Android Auto redraws Now Playing and its queue list (back at the top) on every update, and the status
+        // is read every few seconds now: only publish what changed, or a position that has drifted.
+        String key = sessionKey(playbackState) + "|" + lastStatus.title + "|" + artist + "|" + lastStatus.album + "|" +
+                lastStatus.duration + "|" + System.identityHashCode(artwork);
+        long now = SystemClock.elapsedRealtime();
+        long expected = publishedPosition + (long) ((now - publishedAt) * publishedSpeed);
+        if (key.equals(publishedKey) && Math.abs(playbackState.getPosition() - expected) < POSITION_DRIFT_MS) {
+            return;
+        }
+        publishedKey = key;
+        publishedPosition = playbackState.getPosition();
+        publishedSpeed = playbackState.getPlaybackSpeed();
+        publishedAt = now;
+        mediaSession.setPlaybackState(playbackState);
+        mediaSession.setMetadata(meta.build());
     }
 
-    private void startForegroundService() {
-        Utils.debug("");
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            createNotificationChannel();
-        } else {
-            notificationBuilder = new NotificationCompat.Builder(this);
-        }
-        initialiseCometClient();
-        createNotification();
-        registerCallStateListener();
-        isRunning = true;
-    }
-
-    private void initialiseCometClient() {
-        if (null==prefs) {
-            prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
-        }
-        String setting = prefs.getString(SettingsActivity.NOTIFCATIONS_PREF_KEY, NO_NOTIFICATION);
-        if (!setting.equals(FULL_NOTIFICATION)) {
-            cometClient.disconnect();
-            if (null!=connectionChangeListener) {
-                unregisterReceiver(connectionChangeListener);
-                connectionChangeListener = null;
+    private static String sessionKey(PlaybackStateCompat state) {
+        StringBuilder key = new StringBuilder();
+        key.append(state.getState()).append('|').append(state.getActiveQueueItemId()).append('|').append(state.getActions());
+        if (null!=state.getCustomActions()) {
+            for (PlaybackStateCompat.CustomAction action : state.getCustomActions()) {
+                key.append('|').append(action.getAction()).append(':').append(action.getName()).append(':').append(action.getIcon());
             }
-        } else {
-            cometClient.connect();
-            if (null==connectionChangeListener) {
-                connectionChangeListener = new ConnectionChangeListener(this);
-                IntentFilter filter =  new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
-                registerReceiver(connectionChangeListener, filter);
-            }
         }
-        notificationType = setting;
-    }
-
-    @RequiresApi(Build.VERSION_CODES.O)
-    private void createNotificationChannel() {
-        Utils.debug("");
-        notificationManager = NotificationManagerCompat.from(this);
-        NotificationChannel chan = new NotificationChannel(NOTIFICATION_CHANNEL_ID, getApplicationContext().getResources().getString(R.string.main_notification), NotificationManager.IMPORTANCE_LOW);
-        chan.setLightColor(Color.BLUE);
-        chan.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
-        chan.setShowBadge(false);
-        chan.enableLights(false);
-        chan.enableVibration(false);
-        chan.setSound(null, null);
-        notificationManager.createNotificationChannel(chan);
-        notificationBuilder = new NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID);
-    }
-
-    @NonNull
-    private PendingIntent getPendingIntent(@NonNull String action) {
-        Intent intent = new Intent(this, ControlService.class);
-        intent.setAction(action);
-        return PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
-    }
-
-    private MediaStyle getMediaStyle() {
-        MediaStyle mediaStyle = new MediaStyle();
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            if (FULL_NOTIFICATION.equals(notificationType)) {
-                mediaStyle.setShowActionsInCompactView(0, 1, 2);
-            } else {
-                mediaStyle.setShowActionsInCompactView(1, 2, 3);
-            }
-        } else {
-            mediaStyle.setMediaSession(mediaSession.getSessionToken());
-        }
-        return mediaStyle;
+        return key.toString();
     }
 
     private synchronized Bitmap getFallback() {
@@ -383,219 +991,41 @@ public class ControlService extends Service {
         return fallbackBitmap;
     }
 
-    @SuppressLint("MissingPermission")
-    private synchronized Notification updateNotification() {
-        Utils.debug("");
-        if (!Utils.notificationAllowed(this, NOTIFICATION_CHANNEL_ID)) {
-            return null;
-        }
+    private void fetchCoverArt(String url) {
         try {
-            boolean isFull = FULL_NOTIFICATION.equals(notificationType);
-            Intent intent = new Intent(this, MainActivity.class);
-            PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, intent,
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : PendingIntent.FLAG_UPDATE_CURRENT);
-            boolean statusValid = false;
-            if (null!=lastStatus && lastStatus.id.equals(MainActivity.activePlayer) && isFull) {
-                statusValid = true;
-            } else {
-                lastStatus = null;
-            }
-            notificationBuilder
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setSmallIcon(R.drawable.ic_mono_icon)
-                    .setContentTitle(MainActivity.activePlayerName == null || MainActivity.activePlayerName.isEmpty() ? getResources().getString(R.string.no_player) : MainActivity.activePlayerName)
-                    .setCategory(Notification.CATEGORY_SERVICE)
-                    .setContentIntent(pendingIntent)
-                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                    .setVibrate(null)
-                    .setSound(null)
-                    .setShowWhen(false)
-                    .setStyle(getMediaStyle())
-                    .setChannelId(NOTIFICATION_CHANNEL_ID);
-
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                notificationBuilder.clearActions();
-                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_prev, "Previous", getPendingIntent(PREV_TRACK)));
-                if (!statusValid) {
-                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_play, "Play", getPendingIntent(PLAY_TRACK)));
-                    if (!isFull) {
-                        notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_pause, "Pause", getPendingIntent(PAUSE_TRACK)));
-                    }
-                } else if (lastStatus.isPlaying) {
-                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_pause, "Pause", getPendingIntent(PAUSE_TRACK)));
-                } else {
-                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_play, "Play", getPendingIntent(PLAY_TRACK)));
-                }
-                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_next, "Next", getPendingIntent(NEXT_TRACK)));
-                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_action_quit, getString(R.string.quit), getPendingIntent(QUIT_APP)));
-                notificationBuilder.setSubText(statusValid ? lastStatus.display() : getResources().getString(R.string.notification_meta_text));
-            } else {
-                PlaybackStateCompat.Builder playbackStateBuilder = new PlaybackStateCompat.Builder();
-                if (statusValid) {
-                    playbackStateBuilder.setState(lastStatus.isPlaying ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_STOPPED, lastStatus.time, lastStatus.isPlaying ? 1.0f : 0)
-                                        .setActions(PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS | PlaybackStateCompat.ACTION_SKIP_TO_NEXT | PlaybackStateCompat.ACTION_SEEK_TO);
-                } else {
-                    playbackStateBuilder.setState(PlaybackStateCompat.STATE_STOPPED, 0, 0)
-                                        .setActions(PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS | PlaybackStateCompat.ACTION_SKIP_TO_NEXT);
-                }
-                playbackStateBuilder.addCustomAction(ACTION_POWER, getString(R.string.power), android.R.drawable.ic_lock_power_off)
-                        .addCustomAction(ACTION_QUIT, getString(R.string.quit), R.drawable.ic_action_quit);
-                playbackState = playbackStateBuilder.build();
-                mediaSession.setPlaybackState(playbackState);
-                if (mediaSessionCallback==null) {
-                    mediaSessionCallback=new MediaSessionCompat.Callback() {
-                        @Override
-                        public void onPlay() {
-                            Utils.debug("");
-                            if (null!=lastStatus && lastStatus.id.equals(MainActivity.activePlayer) && isFull) {
-                                sendCommand(PLAY_COMMAND);
-                            } else {
-                                mediaSession.setPlaybackState(null);
-                                sendCommand(TOGGLE_PLAY_PAUSE_COMMAND);
-                                mediaSession.setPlaybackState(playbackState);
-                            }
-                        }
-
-                        @Override
-                        public void onPause() {
-                            Utils.debug("");
-                            sendCommand(PAUSE_COMMAND);
-                        }
-
-                        @Override
-                        public void onSkipToNext() {
-                            sendCommand(NEXT_COMMAND);
-                        }
-
-                        @Override
-                        public void onSkipToPrevious() {
-                            sendCommand(PREV_COMMAND);
-                        }
-
-                        @Override
-                        public void onSeekTo(long pos) {
-                            sendCommand(new String[]{"time", Double.toString(pos/1000.0)});
-                        }
-
-                        @Override
-                        public void onCustomAction(String action, Bundle extras) {
-                            if (ACTION_QUIT.equals(action)) {
-                                quit();
-                            } else if (ACTION_POWER.equals(action)) {
-                                sendCommand(POWER_COMMAND);
-                            }
-                        }
-                    };
-                }
-                mediaSession.setFlags(MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS | MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS);
-                mediaSession.setCallback(mediaSessionCallback);
-
-                boolean useHardwareVolume = prefs.getBoolean(SettingsActivity.HARDWARE_VOLUME_PREF_KEY, true);
-                if (lastUseHardwareVolume==null || lastUseHardwareVolume!=useHardwareVolume) {
-                    lastUseHardwareVolume = useHardwareVolume;
-                    if (useHardwareVolume) {
-                        volumeProvider = null;
-                        mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC);
-                    } else {
-                        volumeProvider = new VolumeProviderCompat(VolumeProviderCompat.VOLUME_CONTROL_ABSOLUTE, 100, statusValid && lastStatus.volume>=0 ? lastStatus.volume : 50) {
-                            @Override
-                            public void onAdjustVolume(int direction) {
-                                Utils.debug(""+direction);
-                                if (direction > 0) {
-                                    sendCommand(incVolumeCommand);
-                                } else if (direction < 0) {
-                                    sendCommand(decVolumeCommand);
-                                }
-                            }
-
-                            @Override
-                            public void onSetVolumeTo(int volume) {
-                                Utils.debug(""+volume);
-                                sendCommand(new String[]{"mixer", "volume", Integer.toString(volume)});
-                                setCurrentVolume(volume);
-                            }
-                        };
-                        mediaSession.setPlaybackToRemote(volumeProvider);
-                    }
-                } else if (null!=volumeProvider && statusValid && lastStatus.volume>=0) {
-                    volumeProvider.setCurrentVolume(lastStatus.volume);
-                }
-
-                String title = MainActivity.activePlayerName == null || MainActivity.activePlayerName.isEmpty() ? getResources().getString(R.string.no_player) : MainActivity.activePlayerName;
-                MediaMetadataCompat.Builder metaBuilder = new MediaMetadataCompat.Builder();
-                metaBuilder.putString(MediaMetadata.METADATA_KEY_ARTIST, title);
-
-                if (statusValid) {
-                    Utils.debug("Full meta data - " + lastStatus.toString());
-                    metaBuilder.putString(MediaMetadata.METADATA_KEY_TITLE, lastStatus.display())
-                            .putLong(MediaMetadata.METADATA_KEY_DURATION, lastStatus.duration);
-                    if (Utils.isEmpty(lastStatus.cover)) {
-                        metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, getFallback());
-                    } else {
-                        if (lastStatus.cover.equals(currentCover)) {
-                            metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, currentBitmap);
-                        } else {
-                            fetchCover(metaBuilder);
-                        }
-                    }
-                } else {
-                    metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, getFallback())
-                            .putString(MediaMetadata.METADATA_KEY_TITLE, getResources().getString(R.string.notification_meta_text))
-                            .putLong(MediaMetadata.METADATA_KEY_DURATION, 0);
-                }
-                Utils.debug("Set media session title to " + title);
-                mediaSession.setMetadata(metaBuilder.build());
-                mediaSession.setActive(true);
-            }
-
-            Notification notification = notificationBuilder.build();
-            Utils.debug("Build notification.");
-            notificationManager.notify(MSG_ID, notification);
-            return notification;
-        } catch (Exception e) {
-            Utils.error("Failed to create control notification", e);
-        }
-        return null;
-    }
-
-    public void quit() {
-        stopForegroundService();
-        new LocalPlayer(prefs, this).autoStop();
-        System.exit(0);
-    }
-
-    private void fetchCover(MediaMetadataCompat.Builder metaBuilder) {
-        currentCover = null;
-        Utils.debug(lastStatus.cover);
-        if (null==executor) {
-            executor = Executors.newSingleThreadExecutor();
-        }
-        executor.execute(() -> {
-            try {
-                URL url = new URL(lastStatus.cover);
-                URLConnection con = url.openConnection();
-                String user = prefs.getString(LMS_USERNAME_KEY, "");
-                String pass = prefs.getString(LMS_PASSWORD_KEY, "");
+            URL coverUrl = new URL(url);
+            URLConnection connection = coverUrl.openConnection();
+            connection.setConnectTimeout(COVER_TIMEOUT_MS);
+            connection.setReadTimeout(COVER_TIMEOUT_MS);
+            SharedPreferences preferences = null==prefs ?
+                    PreferenceManager.getDefaultSharedPreferences(getApplicationContext()) : prefs;
+            ServerDiscovery.Server server = new ServerDiscovery.Server(
+                    preferences.getString(SettingsActivity.SERVER_PREF_KEY, null));
+            int coverPort = coverUrl.getPort()<0 ? coverUrl.getDefaultPort() : coverUrl.getPort();
+            if (null!=server.ip && server.ip.equalsIgnoreCase(coverUrl.getHost()) && server.port==coverPort) {
+                String user = preferences.getString(LMS_USERNAME_KEY, "");
+                String pass = preferences.getString(LMS_PASSWORD_KEY, "");
                 if (!user.isEmpty() && !pass.isEmpty()) {
-                    con.setRequestProperty("Authorization", "Basic " + B64Code.encode(user + ":" + pass));
+                    connection.setRequestProperty("Authorization", "Basic " + B64Code.encode(user + ":" + pass));
                 }
-
-                currentBitmap = decodeCover(con.getInputStream());
-                if (null!=currentBitmap) {
-                    currentCover = lastStatus.cover;
-                }
+            }
+            Bitmap bitmap;
+            try (InputStream in = connection.getInputStream()) {
+                bitmap = decodeCover(in);
+            }
+            if (null!=bitmap) {
                 handler.post(() -> {
-                    metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, currentBitmap==null ? getFallback() : currentBitmap);
-                    mediaSession.setMetadata(metaBuilder.build());
-                    mediaSession.setActive(true);
-                    updateNotification();
+                    if (url.equals(currentCoverUrl)) {
+                        currentCoverBitmap = bitmap;
+                        updateMediaSession();
+                    }
                 });
-            } catch (Exception e) { Utils.error("Cover error", e); }
-        });
+            }
+        } catch (Exception e) {
+            Utils.debug("Failed to fetch cover art: " + e.getMessage());
+        }
     }
 
-    // Decode, scaling down so that large covers are not passed to SystemUI/launchers on each update.
     private static Bitmap decodeCover(InputStream stream) throws IOException {
         byte[] data;
         try (InputStream in = stream; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
@@ -624,14 +1054,1020 @@ public class ControlService extends Service {
         }
         int largest = Math.max(bitmap.getWidth(), bitmap.getHeight());
         if (largest > MAX_COVER_SIZE) {
-            float scale = (float)MAX_COVER_SIZE / largest;
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, Math.round(bitmap.getWidth() * scale), Math.round(bitmap.getHeight() * scale), true);
+            float scale = (float) MAX_COVER_SIZE / largest;
+            Bitmap scaled = Bitmap.createScaledBitmap(bitmap,
+                    Math.round(bitmap.getWidth() * scale), Math.round(bitmap.getHeight() * scale), true);
             if (scaled != bitmap) {
                 bitmap.recycle();
             }
             bitmap = scaled;
         }
         return bitmap;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        if (null!=intent && SERVICE_INTERFACE.equals(intent.getAction())) {
+            return super.onBind(intent);
+        }
+        Utils.debug("");
+        if (foregroundRefused) {
+            createNotification();
+        }
+        return messenger.getBinder();
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        Utils.debug("");
+        cometClient = new CometClient(this);
+        mediaSession = new MediaSessionCompat(getApplicationContext(), "Lyrion");
+        mediaSession.setFlags(MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS |
+                MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        mediaSession.setCallback(getMediaSessionCallback());
+        mediaSession.setActive(true);
+        mediaSession.setPlaybackState(playbackStateBuilder(
+                PlaybackStateCompat.STATE_NONE, 0, 0f).build());
+        setSessionToken(mediaSession.getSessionToken());
+        PreferenceManager.getDefaultSharedPreferences(getApplicationContext()).registerOnSharedPreferenceChangeListener(prefsListener);
+        startForegroundService();
+        androidAutoConnection = new AndroidAutoConnection(this, handler, this::carConnectionChanged);
+        androidAutoConnection.start();
+    }
+
+    @Override
+    public void onDestroy() {
+        Utils.debug("");
+        PreferenceManager.getDefaultSharedPreferences(getApplicationContext()).unregisterOnSharedPreferenceChangeListener(prefsListener);
+        if (null!=connectionChangeListener) {
+            unregisterReceiver(connectionChangeListener);
+            connectionChangeListener = null;
+        }
+        if (null!=androidAutoConnection) {
+            androidAutoConnection.stop();
+            androidAutoConnection = null;
+        }
+        if (null!=cometClient) {
+            cometClient.disconnect();
+        }
+        if (null!=browseExecutor) {
+            browseExecutor.shutdownNow();
+            browseExecutor = null;
+        }
+        cancelPlayerAvailabilityCheck();
+        androidAutoPlayerStartup.stop();
+        handler.removeCallbacks(commandStatusRefresh);
+        browseHelper = null;
+        if (null!=mediaSession) {
+            mediaSession.setActive(false);
+            mediaSession.release();
+            mediaSession = null;
+        }
+        unregisterCallStateListener();
+        stopForeground(true);
+        isRunning = false;
+        super.onDestroy();
+    }
+
+    private void sendCommand(String[] command) {
+        if (Utils.isEmpty(MainActivity.activePlayer)) {
+            return;
+        }
+        if (null==rpc) {
+            rpc = new JsonRpc(getApplicationContext());
+        }
+        if (PAUSE_COMMAND == command) {
+            pauseSentAt = SystemClock.elapsedRealtime();
+            androidAutoAudible.stop();
+        } else if (PLAY_COMMAND == command || NEXT_COMMAND == command || PREV_COMMAND == command ||
+                POWER_ON_COMMAND == command || "time".equals(command[0]) ||
+                ("playlist".equals(command[0]) && "index".equals(command[1]))) {
+            carResumeGuard.cancel("playback started from here");
+        }
+        if (POWER_OFF_COMMAND == command) {
+            androidAutoAudible.stop();
+            powerOffSentAt = SystemClock.elapsedRealtime();
+        }
+        rpc.sendMessage(MainActivity.activePlayer, command);
+        if (null!=cometClient && !cometClient.isConnected() && Utils.isNetworkConnected(this)) {
+            cometClient.connect();
+        }
+        // Don't rely only on the CometD push for the result: its streaming connection can go silent for
+        // up to a minute before being detected, leaving Android Auto showing a stale state.
+        handler.removeCallbacks(commandStatusRefresh);
+        handler.postDelayed(commandStatusRefresh, COMMAND_STATUS_REFRESH_MS);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (null!=intent) {
+            String action = intent.getAction();
+            if (PREV_TRACK.equals(action)) {
+                sendCommand(PREV_COMMAND);
+            } else if (PLAY_TRACK.equals(action)) {
+                sendCommand(PLAY_COMMAND);
+            } else if (PAUSE_TRACK.equals(action)) {
+                cancelPendingPlay("paused");
+                sendCommand(PAUSE_COMMAND);
+            } else if (NEXT_TRACK.equals(action)) {
+                sendCommand(NEXT_COMMAND);
+            } else if (QUIT_APP.equals(action)) {
+                quit();
+            }
+        }
+        if (null!=mediaSession) {
+            MediaButtonReceiver.handleIntent(mediaSession, intent);
+        }
+        super.onStartCommand(intent, flags, startId);
+        if (foregroundRefused) {
+            createNotification();
+        }
+        if (foregroundRefused) {
+            Utils.warn("Not allowed in the foreground, stopping");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        return START_STICKY;
+    }
+
+    private void startForegroundService() {
+        Utils.debug("");
+        notificationManager = NotificationManagerCompat.from(this);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            createNotificationChannel();
+        } else {
+            notificationBuilder = new NotificationCompat.Builder(this);
+        }
+        initialiseCometClient();
+        configurePlaybackVolume();
+        createNotification();
+        registerCallStateListener();
+        isRunning = true;
+    }
+
+    private void initialiseCometClient() {
+        if (null==prefs) {
+            prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
+        }
+        if (Utils.isEmpty(MainActivity.activePlayer)) {
+            MainActivity.activePlayer = prefs.getString(MainActivity.CURRENT_PLAYER_ID_KEY, null);
+        }
+        applyPlayerRestriction();
+        new LocalPlayer(prefs, getApplicationContext()).autoStart(false);
+        String setting = prefs.getString(SettingsActivity.NOTIFCATIONS_PREF_KEY, NO_NOTIFICATION);
+        notificationType = setting;
+        cometClient.setPlayer(MainActivity.activePlayer);
+        cometClient.connect();
+        startPlayerAvailabilityCheck();
+        if (null==connectionChangeListener) {
+            connectionChangeListener = new ConnectionChangeListener(this);
+            IntentFilter filter = new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
+            registerReceiver(connectionChangeListener, filter);
+        }
+    }
+
+    // The active player was changed elsewhere (phone UI or Android Auto's player list) - follow it.
+    private void activePlayerChanged() {
+        String player = MainActivity.activePlayer;
+        if (null==cometClient || Utils.isEmpty(player)) {
+            return;
+        }
+        Utils.debug("Active player changed to " + player);
+        cancelPendingPlay("another player selected");
+        cancelPlayerAvailabilityCheck();
+        cometClient.setPlayer(player);
+        if (!cometClient.isConnected() && Utils.isNetworkConnected(this)) {
+            cometClient.connect();
+        }
+        updateMediaSession();
+        updateNotification();
+        notifyChildrenChanged(LmsBrowseHelper.PLAYERS_ID);
+    }
+
+    private void applyPlayerRestriction() {
+        String restricted = restrictedPlayer();
+        if (null!=restricted && !Utils.isEmpty(MainActivity.activePlayer) &&
+                !PlayerAvailability.isDefaultPlayer(prefs, restricted, MainActivity.activePlayer, MainActivity.activePlayerName)) {
+            // Don't control a previously used player; the availability check selects the default one.
+            MainActivity.activePlayer = null;
+            MainActivity.activePlayerName = null;
+            if (null!=cometClient) {
+                cometClient.setPlayer(null);
+            }
+        }
+    }
+
+    private String restrictedPlayer() {
+        if (null==prefs) {
+            prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
+        }
+        return PlayerAvailability.restrictedPlayer(prefs);
+    }
+
+    private void startPlayerAvailabilityCheck() {
+        startPlayerAvailabilityCheck(0);
+    }
+
+    private void startPlayerAvailabilityCheck(long delayMs) {
+        if (Utils.isEmpty(MainActivity.activePlayer) && null==restrictedPlayer()) {
+            return;
+        }
+        playerAvailabilityDeadline = SystemClock.elapsedRealtime() + delayMs + PLAYER_AVAILABILITY_TIMEOUT_MS;
+        playerWasUnavailable = false;
+        handler.removeCallbacks(playerAvailabilityCheck);
+        handler.postDelayed(playerAvailabilityCheck, delayMs);
+    }
+
+    private void cancelPlayerAvailabilityCheck() {
+        handler.removeCallbacks(playerAvailabilityCheck);
+        playerAvailabilityDeadline = 0;
+        playerWasUnavailable = false;
+        playerStartPending = false;
+        playAfterStart = null;
+    }
+
+    // Main thread only (see selectedHere).
+    private void saveSelectedPlayer(String playerId) {
+        if (playerId.equals(prefs.getString(MainActivity.CURRENT_PLAYER_ID_KEY, null))) {
+            return; // unchanged: the listener isn't called
+        }
+        selectedHere = playerId;
+        prefs.edit().putString(MainActivity.CURRENT_PLAYER_ID_KEY, playerId).apply();
+    }
+
+    // A play waiting for the player is no longer wanted. Main thread only.
+    private void cancelPendingPlay(String reason) {
+        playRequests.cancel();
+        if (null!=playAfterStart) {
+            Utils.debug("Dropping the play waiting for the player: " + reason);
+            playAfterStart = null;
+        }
+    }
+
+    // A new play for the active player, taken when it arrives. Main thread only.
+    private PlayRequests.Request newPlayRequest() {
+        carResumeGuard.cancel("a play arrived");
+        androidAutoAudible.stop();
+        return playRequests.next(MainActivity.activePlayer);
+    }
+
+    // Runs play on the main thread, only if no Pause, newer play or other player selection came since it was
+    // requested. Pause and player selections run on the main thread too, so none can come between this check and
+    // the command play sends. Can be run on any thread.
+    private Runnable guardPlay(PlayRequests.Request request, Runnable play) {
+        return () -> handler.post(() -> {
+            if (!playRequests.isWanted(request, MainActivity.activePlayer)) {
+                Utils.debug("Dropping play requested for " + request.playerId + ": paused, replaced or another player selected");
+                return;
+            }
+            play.run();
+        });
+    }
+
+    private void checkPlayerAvailability() {
+        final String playerId = MainActivity.activePlayer;
+        final String restricted = restrictedPlayer();
+        if (Utils.isEmpty(playerId) && null==restricted) {
+            return;
+        }
+        getBrowseExecutor().execute(() -> {
+            List<PlayerAvailability.Player> players = fetchPlayers();
+            PlayerAvailability.Player player = null==restricted
+                    ? PlayerAvailability.findConnectedPlayer(players, playerId)
+                    : PlayerAvailability.findConnectedAllowedPlayer(players, restricted);
+            handler.post(() -> playerAvailabilityChecked(playerId, restricted, players, player));
+        });
+    }
+
+    private void playerAvailabilityChecked(String playerId, String restricted, List<PlayerAvailability.Player> players,
+                                           PlayerAvailability.Player player) {
+        if (!Objects.equals(playerId, MainActivity.activePlayer) || !Objects.equals(restricted, restrictedPlayer())) {
+            return;
+        }
+        if (player != null) {
+            PlayerAvailability.rememberDefaultPlayer(prefs, restricted, player.id);
+            boolean changed = !player.id.equals(MainActivity.activePlayer);
+            if (changed) {
+                Utils.debug("Selecting default player " + player.name + ", id:" + player.id);
+                MainActivity.activePlayer = player.id;
+                saveSelectedPlayer(player.id);
+            }
+            MainActivity.activePlayerName = player.name;
+            boolean started = playerStartPending;
+            playerStartPending = false;
+            // After starting the player app always reconnect: LMS may still list the player from before.
+            if (playerWasUnavailable || changed || started) {
+                cometClient.setPlayer(player.id);
+                cometClient.reconnect();
+            }
+            if (started) {
+                // Only this phone's player, whose app was started here; a player elsewhere is left as it is.
+                if (isLocalPlayer(players, player.id)) {
+                    powerOn(player);
+                }
+                if (null!=playAfterStart) {
+                    Runnable play = playAfterStart;
+                    playAfterStart = null;
+                    // After the power command, which is sent asynchronously
+                    handler.postDelayed(() -> getBrowseExecutor().execute(play), COMMAND_STATUS_REFRESH_MS);
+                }
+            }
+            updateMediaSession();
+            if (changed) {
+                updateNotification();
+            }
+            if (changed || playerWasUnavailable || started) {
+                notifyChildrenChanged(LmsBrowseHelper.PLAYERS_ID); // shows it as connected
+            }
+            return;
+        }
+        playerWasUnavailable = true;
+        long now = SystemClock.elapsedRealtime();
+        if (playerStartPending && autoPlayerStarted && now >= nextPlayerRestart) {
+            if (!awaitedPlayerMayBeLocal(players, playerId, restricted)) {
+                // e.g. a player at home, or another player app's player: restarting this phone's app won't bring it.
+                Utils.debug("Waiting for a player that isn't this phone's, not restarting the player app");
+                playerStartPending = false;
+            } else if (playerRestarts < MAX_PLAYER_RESTARTS) {
+                playerRestarts++;
+                nextPlayerRestart = now + PLAYER_RESTART_MS;
+                restartPlayerApp();
+            } else {
+                Utils.debug("Player still not connected, giving up restarting the player app");
+                playerStartPending = false;
+            }
+        }
+        if (SystemClock.elapsedRealtime() < playerAvailabilityDeadline) {
+            handler.postDelayed(playerAvailabilityCheck, PLAYER_AVAILABILITY_RETRY_MS);
+        } else if (null!=restricted) {
+            // The default player may start (e.g. Squeezelite on car connect) at any time - keep looking.
+            handler.postDelayed(playerAvailabilityCheck, RESTRICTED_PLAYER_RETRY_MS);
+        }
+    }
+
+    // The player app was started but its player has not appeared in LMS - stop it and start it again.
+    private void restartPlayerApp() {
+        Utils.debug("Player not connected, restarting the player app (" + playerRestarts + "/" + MAX_PLAYER_RESTARTS + ")");
+        LocalPlayer localPlayer = new LocalPlayer(prefs, getApplicationContext());
+        localPlayer.stop();
+        handler.postDelayed(localPlayer::start, PLAYER_RESTART_DELAY_MS);
+    }
+
+    // Switching this phone's player off in LMS makes the Squeezelite app stop its player, after which LMS can't
+    // switch it on again. So switching this phone's player on also (re)starts the player app: if the player isn't
+    // connected, the player app is started and the player switched on once it connects; otherwise it is switched
+    // on, and if it still isn't on shortly after, the player app is restarted.
+    private void powerPressed() {
+        String playerId = MainActivity.activePlayer;
+        if (Utils.isEmpty(playerId)) {
+            return;
+        }
+        PlayerStatus status = lastStatus;
+        boolean shownOn = null!=status && playerId.equals(status.id) && status.powered;
+        getBrowseExecutor().execute(() -> {
+            List<PlayerAvailability.Player> players = fetchPlayers();
+            PlayerAvailability.Player player = PlayerAvailability.findPlayer(players, playerId);
+            // The status can be stale, so only switch off if LMS also says the player is on.
+            boolean switchingOff = shownOn && (null==players || (null!=player && player.connected && player.powered));
+            long time = switchingOff && status.trackId > 0 ? fetchResumeTime(playerId) : -1;
+            handler.post(() -> {
+                if (!playerId.equals(MainActivity.activePlayer)) {
+                    return;
+                }
+                if (switchingOff) {
+                    if (time > 0) {
+                        saveResumePosition(playerId, status.trackId, time);
+                    }
+                    sendCommand(POWER_OFF_COMMAND);
+                } else {
+                    switchOn(players, playerId);
+                }
+            });
+        });
+    }
+
+    private void switchOn(List<PlayerAvailability.Player> players, String playerId) {
+        if (startPlayerApp(players, playerId, null)) {
+            return; // switched on once it connects
+        }
+        boolean local = isLocalPlayer(players, playerId);
+        if (local) {
+            // Does nothing if the player app is running, but starts its player if that was stopped.
+            new LocalPlayer(prefs, getApplicationContext()).start();
+        }
+        Utils.debug("Switching on " + playerId);
+        sendCommand(POWER_ON_COMMAND);
+        if (local) {
+            handler.postDelayed(() -> checkSwitchedOn(playerId, null), POWER_ON_CHECK_MS);
+        }
+    }
+
+    // This phone's player was switched on: if LMS doesn't list it as on and connected, restart the player app and
+    // switch the player on (and do play, if set) once it connects.
+    private void checkSwitchedOn(String playerId, Runnable play) {
+        getBrowseExecutor().execute(() -> {
+            List<PlayerAvailability.Player> players = fetchPlayers();
+            PlayerAvailability.Player player = PlayerAvailability.findPlayer(players, playerId);
+            handler.post(() -> {
+                if (!playerId.equals(MainActivity.activePlayer) || null==players ||
+                        (null!=player && player.connected && player.powered)) {
+                    return;
+                }
+                Utils.debug("Player still not on after switching it on, restarting the player app");
+                autoPlayerStarted = true;
+                restartPlayerApp();
+                // Not before the restart, which would find the old connection.
+                startPlayerAvailabilityCheck(PLAYER_RESTART_DELAY_MS + PLAYER_AVAILABILITY_RETRY_MS);
+                playerStartPending = true;
+                playAfterStart = play;
+                playerRestarts = 0;
+                nextPlayerRestart = SystemClock.elapsedRealtime() + PLAYER_RESTART_MS;
+                setBuffering();
+            });
+        });
+    }
+
+    // The current position (ms) if LMS is set to pause the player when it is switched off, else -1.
+    // Called on the browse executor.
+    private long fetchResumeTime(String playerId) {
+        try {
+            if (null==rpc) {
+                rpc = new JsonRpc(getApplicationContext());
+            }
+            JSONObject response = rpc.sendMessageSync(playerId, new String[]{"playerpref", "powerOnResume", "?"}, 3000);
+            JSONObject result = null==response ? null : response.optJSONObject("result");
+            if (null==result || !result.optString("_p2").startsWith("PauseOff")) {
+                return -1;
+            }
+            response = rpc.sendMessageSync(playerId, new String[]{"time", "?"}, 3000);
+            result = null==response ? null : response.optJSONObject("result");
+            return null==result ? -1 : (long) (result.optDouble("_time", 0) * 1000.0);
+        } catch (Exception e) {
+            Utils.debug("Failed to read the position: " + e.getMessage());
+        }
+        return -1;
+    }
+
+    private synchronized void saveResumePosition(String playerId, long trackId, long time) {
+        Utils.debug("Saving position " + Utils.timeStr(time) + " of " + playerId);
+        carResumeSeeking = null;
+        resumePlayer = playerId;
+        resumeTrackId = trackId;
+        resumeTime = time;
+        carResumeSeek.reset();
+    }
+
+    // LMS can't seek a stopped player, so until it plays again show the saved position rather than 0:00.
+    private synchronized long displayTime(PlayerStatus status) {
+        return null!=resumePlayer && resumePlayer.equals(status.id) && !status.isPlaying && status.time < resumeTime &&
+                (status.trackId <= 0 || status.trackId == resumeTrackId) ? resumeTime : status.time;
+    }
+
+    // LMS stops a paused player that reconnects (its state table: ContinuePlay while paused -> _Stop), e.g. after
+    // the phone changed networks, and playing it then starts the track at 0:00. Keep the paused position: it is
+    // shown while stopped and seeked to once the track plays (as after Power off). Only when the stop came with a
+    // new connection of the player (ReconnectStop): a Stop from a controller is left alone. Not after a Power off
+    // from here, which has its own handling (players set to stop at power off are left alone). Called with the
+    // status lock held.
+    private void checkStoppedWhilePaused(PlayerStatus status) {
+        long paused = reconnectStop.check(status, SystemClock.elapsedRealtime());
+        if (paused < 0 || (0!=powerOffSentAt && SystemClock.elapsedRealtime() - powerOffSentAt < POWER_OFF_STOP_MS) ||
+                status.id.equals(resumePlayer)) {
+            return;
+        }
+        Utils.debug("Stopped by LMS while paused at " + Utils.timeStr(paused) + " (the player reconnected), " +
+                "keeping that for the next play");
+        saveResumePosition(status.id, status.trackId, paused);
+    }
+
+    // Called with the status lock held.
+    private void checkResumePosition(PlayerStatus status) {
+        if (null==resumePlayer || null==status || !resumePlayer.equals(status.id)) {
+            return;
+        }
+        if (status.trackId > 0 && status.trackId != resumeTrackId) {
+            resumePlayer = null; // another track was played
+            carResumeSeeking = null;
+        } else if (status.isPlaying && status.trackId == resumeTrackId) {
+            if (status.duration > 0 && status.time >= status.duration - StuckTrack.AT_END_MS &&
+                    resumeTime < status.duration - StuckTrack.AT_END_MS) {
+                // Right after a (re)start LMS can report the end of the track until the player's first status:
+                // that would skip the seek. Wait for the next one (for a car resume not for ever, see
+                // AndroidAutoResumeSeek).
+                long now = SystemClock.elapsedRealtime();
+                long wait = carResumeSeek.atEnd(null!=carResumeSeeking, now);
+                if (wait < 0) {
+                    return;
+                }
+                if (wait > 0) {
+                    handler.removeCallbacks(resumeEndCheck);
+                    handler.postDelayed(resumeEndCheck, wait + 100);
+                    return;
+                }
+                Utils.debug("LMS still shows the end of the track " + carResumeSeek.atEndFor(now) / 1000 +
+                        " s after the resume: seeking now");
+            }
+            if (0!=pauseSentAt && SystemClock.elapsedRealtime() - pauseSentAt < PAUSE_STATUS_STALE_MS) {
+                Utils.debug("Paused just now, not seeking to " + Utils.timeStr(resumeTime) + " yet");
+                return;
+            }
+            carResumeSeek.reset();
+            handler.removeCallbacks(resumeEndCheck);
+            if (AndroidAutoResumeSeek.needed(null!=carResumeSeeking, status.time, resumeTime, status.duration)) {
+                Utils.debug("Resuming " + status.id + " at " + Utils.timeStr(resumeTime));
+                if (null!=carResumeSeeking && carResumeSeeking==carResumeSentFor) {
+                    carResumeSent(carResumeSeeking); // the seek after the resume's own play
+                }
+                rpc.sendMessage(status.id, new String[]{"time", String.valueOf(resumeTime / 1000.0)});
+                handler.removeCallbacks(commandStatusRefresh);
+                handler.postDelayed(commandStatusRefresh, COMMAND_STATUS_REFRESH_MS);
+            }
+            resumePlayer = null;
+            carResumeSeeking = null;
+        }
+    }
+
+    // The car disconnected before its resume got to the saved position: the seek would start playback again after
+    // the player's pause at the disconnect (a seek plays in LMS), on the phone's speaker. Drop it, and keep the saved
+    // state for the next drive (the track is still at its start). Returns whether there was one.
+    private synchronized boolean dropCarResumeSeek() {
+        CarResume resume = carResumeSeeking;
+        if (null==resume) {
+            return false;
+        }
+        carResumeSeeking = null;
+        if (resume.player.equals(resumePlayer)) {
+            resumePlayer = null;
+        }
+        Utils.debug("Car disconnected before the resume got to " + Utils.timeStr(resume.time) +
+                ": not seeking, keeping it for the next drive");
+        prefs.edit().putString(AndroidAutoResumeController.STATE_PREF_KEY, resume.serialize()).apply();
+        return true;
+    }
+
+    private void carResumeSent(CarResume resume) {
+        carResumeSentAt = SystemClock.elapsedRealtime();
+        carResumeSentFor = resume;
+    }
+
+    private boolean carResumeSentJustNow() {
+        return null!=carResumeSentFor && SystemClock.elapsedRealtime() - carResumeSentAt <= CAR_RESUME_RACE_MS;
+    }
+
+    // The car disconnected right after the resume's seek was sent: keep its saved state for the next drive, as when
+    // the seek hadn't been sent yet (dropCarResumeSeek), rather than saving the position it is only getting to.
+    private boolean keepCarResumeState() {
+        CarResume resume = carResumeSentFor;
+        if (null==resume) {
+            return false;
+        }
+        Utils.debug("Car disconnected right after the resume's seek to " + Utils.timeStr(resume.time) +
+                ": keeping it for the next drive");
+        prefs.edit().putString(AndroidAutoResumeController.STATE_PREF_KEY, resume.serialize()).apply();
+        return true;
+    }
+
+    // The car disconnected just after the car resume started playback (its play, then its seek). The player pauses
+    // at the disconnect (Squeezelite's "pause on disconnect", or Android Auto taking the audio focus), but LMS ignores
+    // a pause while it is still buffering after a play or a seek (its state table: Pause in BUFFERING -> _NoOp), and
+    // the track then plays on the phone's speaker (seen 2026-11-26). (A seek reaching LMS after the pause is fine: it
+    // keeps a paused player paused.) The resume only plays a player that isn't playing, so pausing it puts it back
+    // as it was before the resume, whatever the disconnect does; the saved state is kept for the next drive. Check a
+    // few times, as a pause sent while it still buffers is ignored too, but only while the resume's play is still
+    // going on: once the player is seen paused or stopped (the disconnect's pause, ours, or someone's Stop), a later
+    // play is someone else's, and a play (or seek, skip, Power on) from here is the user's. Main thread.
+    private void checkCarResumeRace() {
+        if (!carResumeSentJustNow()) {
+            return;
+        }
+        String player = carResumeSentFor.player;
+        long since = SystemClock.elapsedRealtime() - carResumeSentAt;
+        carResumeSentFor = null;
+        Utils.debug("Car disconnected " + since + " ms after the resume's command, checking it didn't play again");
+        carResumeGuard.start(player);
+    }
+
+    // If the active player is this phone's and isn't connected, start the player app; the player is switched on
+    // (and play, if set, is done on the browse executor) once it connects. Returns false if the player app wasn't
+    // started.
+    private boolean startPlayerApp(List<PlayerAvailability.Player> players, String playerId, Runnable play) {
+        if (null==players || !playerId.equals(MainActivity.activePlayer)) {
+            return false;
+        }
+        PlayerAvailability.Player player = PlayerAvailability.findPlayer(players, playerId);
+        if ((null!=player && player.connected) || !isLocalPlayer(players, playerId) ||
+                !new LocalPlayer(prefs, getApplicationContext()).start()) {
+            return false;
+        }
+        Utils.debug("Player not connected, started the player app");
+        autoPlayerStarted = true;
+        startPlayerAvailabilityCheck();
+        playerStartPending = true;
+        playAfterStart = play;
+        playerRestarts = 0;
+        nextPlayerRestart = SystemClock.elapsedRealtime() + PLAYER_RESTART_MS;
+        setBuffering();
+        return true;
+    }
+
+    // Whether the player runs on this phone: by its IP (unless several players share it), or by the ID last seen
+    // at this phone's IP if a player app is set.
+    private boolean isLocalPlayer(List<PlayerAvailability.Player> players, String playerId) {
+        return PlayerAvailability.isLocalPlayer(players, playerId, MainActivity.getLocalIpAddresses(),
+                prefs.getString(PlayerAvailability.LOCAL_PLAYER_ID_KEY, null), hasPlayerApp());
+    }
+
+    // Whether the player waited for (the default player with "Only control default") may be this phone's: it is,
+    // or LMS doesn't list it at all (e.g. the player app's first start). The list couldn't be read: assume it may.
+    private boolean awaitedPlayerMayBeLocal(List<PlayerAvailability.Player> players, String playerId, String restricted) {
+        if (null==players) {
+            return true;
+        }
+        PlayerAvailability.Player awaited = null==restricted
+                ? PlayerAvailability.findPlayer(players, playerId)
+                : PlayerAvailability.findAllowedPlayer(players, restricted);
+        return null==awaited || isLocalPlayer(players, awaited.id);
+    }
+
+    private boolean hasPlayerApp() {
+        String playerApp = prefs.getString(SettingsActivity.PLAYER_APP_PREF_KEY, null);
+        return !Utils.isEmpty(playerApp) && !LocalPlayer.NO_PLAYER.equals(playerApp);
+    }
+
+    private void playCurrent() {
+        sendCommand(PLAY_COMMAND);
+        // Resuming, LMS's first status can still have the old time (seen: the track's end), and
+        // nothing is pushed while a track plays on.
+        handler.postDelayed(commandStatusRefresh, PLAY_STATUS_REFRESH_MS);
+    }
+
+    // "Resume after reconnecting": the car disconnected, remember the active player's track and position.
+    private void saveCarState() {
+        if (carResumeController.keepPending()) {
+            return;
+        }
+        String playerId = MainActivity.activePlayer;
+        if (!prefs.getBoolean(SettingsActivity.RESUME_ON_CONNECT_PREF_KEY, false) || Utils.isEmpty(playerId)) {
+            return;
+        }
+        PlayerStatus status = lastStatus;
+        long now = SystemClock.elapsedRealtime();
+        long sincePlaying = playerId.equals(playingPlayer) ? now - playingSeenAt : -1;
+        long sinceUserPause = 0!=pausedHereAt && playerId.equals(pausedHerePlayer) &&
+                (!pausedHereByKey || now - pausedHereAt >= KEY_PAUSE_BEFORE_DISCONNECT_MS) ? now - pausedHereAt : -1;
+        carResumeController.save(playerId, status, sincePlaying, sinceUserPause);
+    }
+
+    private JSONObject fetchCarStatus(String playerId) throws Exception {
+        if (null==rpc) {
+            rpc = new JsonRpc(getApplicationContext());
+        }
+        return rpc.sendMessageSync(playerId, new String[]{"status", "-", "1", "tags:"}, 3000);
+    }
+
+    private void finishCarResume(CarResume resume, boolean playing) {
+        androidAutoAudible.start(resume.player, true);
+        // Seeked to once it plays.
+        saveResumePosition(resume.player, resume.trackId, resume.time);
+        synchronized (this) {
+            carResumeSeeking = resume;
+        }
+        if (playing) {
+            handler.removeCallbacks(commandStatusRefresh);
+            handler.post(commandStatusRefresh);
+        } else {
+            carResumeSent(resume);
+            playCurrent();
+        }
+    }
+
+    // Main thread only; play is run on the main thread.
+    private void playOnPlayer(Runnable play) {
+        PlayRequests.Request request = newPlayRequest();
+        if (null==restrictedPlayer()) {
+            play.run();
+            return;
+        }
+        getBrowseExecutor().execute(() -> switchOnForPlay(request, play));
+    }
+
+    // With "Only control default" there's no point playing on the default player while it is switched off: switch
+    // it on first, or, if its player app stopped when it was switched off, start that and play once it connects.
+    // Playing before it connects would make LMS run through the whole queue, as every track fails at once.
+    // Called on the browse executor, with the request taken when the play arrived; play is run on the main thread,
+    // now or once the player connects, if it is still wanted then (see guardPlay).
+    private void switchOnForPlay(PlayRequests.Request request, Runnable requestedPlay) {
+        String playerId = request.playerId;
+        Runnable play = guardPlay(request, requestedPlay);
+        // Not skipped when the last status says the player is on: that can be stale.
+        if (null==restrictedPlayer() || Utils.isEmpty(playerId)) {
+            play.run();
+            return;
+        }
+        List<PlayerAvailability.Player> players = fetchPlayers();
+        // A Pause or another play may have come while the player list was read: then don't start or switch on
+        // the player for this one (play would be dropped anyway).
+        if (!playRequests.isWanted(request, MainActivity.activePlayer)) {
+            Utils.debug("Not switching on " + playerId + " for a play no longer wanted");
+            return;
+        }
+        PlayerAvailability.Player player = PlayerAvailability.findPlayer(players, playerId);
+        if (null==player || !player.connected) {
+            handler.post(() -> {
+                if (!playRequests.isWanted(request, MainActivity.activePlayer)) {
+                    Utils.debug("Not starting the player app for a play no longer wanted");
+                    return;
+                }
+                if (!startPlayerApp(players, playerId, play)) {
+                    getBrowseExecutor().execute(play);
+                }
+            });
+            return;
+        }
+        if (!player.powered) {
+            Utils.debug("Switching on " + player.name + " to play");
+            try {
+                rpc.sendMessageSync(playerId, POWER_ON_COMMAND, 3000);
+            } catch (Exception e) {
+                Utils.debug("Failed to switch on: " + e.getMessage());
+            }
+            if (isLocalPlayer(players, playerId)) {
+                // If it still isn't on, the player app is restarted and the current track played once it connects.
+                Runnable playAgain = guardPlay(request, () -> sendCommand(PLAY_COMMAND));
+                handler.postDelayed(() -> checkSwitchedOn(playerId, playAgain), POWER_ON_CHECK_MS);
+            }
+        }
+        play.run();
+    }
+
+    // LMS's player list, or null if it couldn't be read. Called on the browse executor.
+    private List<PlayerAvailability.Player> fetchPlayers() {
+        try {
+            if (null==rpc) {
+                rpc = new JsonRpc(getApplicationContext());
+            }
+            JSONObject response = rpc.sendMessageSync("", new String[]{"players", "0", "100"}, 3000);
+            JSONObject result = null==response ? null : response.optJSONObject("result");
+            if (null!=result) {
+                List<PlayerAvailability.Player> players = PlayerAvailability.parse(result.optJSONArray("players_loop"));
+                PlayerAvailability.rememberLocalPlayer(prefs, players, MainActivity.getLocalIpAddresses());
+                return players;
+            }
+        } catch (Exception e) {
+            Utils.debug("Failed to check players: " + e.getMessage());
+        }
+        return null;
+    }
+
+    // Once the player app is started, the player may be connected but switched off in LMS.
+    private void powerOn(PlayerAvailability.Player player) {
+        if (player.powered) {
+            return;
+        }
+        Utils.debug("Switching on " + player.name);
+        if (null==rpc) {
+            rpc = new JsonRpc(getApplicationContext());
+        }
+        rpc.sendMessage(player.id, POWER_ON_COMMAND);
+        handler.removeCallbacks(commandStatusRefresh);
+        handler.postDelayed(commandStatusRefresh, COMMAND_STATUS_REFRESH_MS);
+    }
+
+    private void carConnectionChanged(boolean connected) {
+        AndroidAutoSession.Event event = carSession.providerState(connected);
+        if (event == AndroidAutoSession.Event.CONFIRMED) {
+            carResumeController.status(lastStatus);
+        } else if (event == AndroidAutoSession.Event.CONNECTED) {
+            Utils.debug("Car connected");
+            androidAutoConnected();
+        } else if (event == AndroidAutoSession.Event.DISCONNECTED) {
+            Utils.debug("Car disconnected");
+            carSession.disconnected();
+            // A play still waiting for the player app would now start on the phone's speaker.
+            cancelPendingPlay("car disconnected");
+            androidAutoAudible.stop();
+            boolean dropped = dropCarResumeSeek();
+            if (!dropped && carResumeSentJustNow()) {
+                dropped = keepCarResumeState();
+            }
+            if (!dropped) {
+                saveCarState();
+            }
+            checkCarResumeRace();
+            updateMediaSession();
+        }
+    }
+
+    /**
+     * Android Auto connected: check the selected library, start the player app (if set to auto start), and
+     * control it if it is the default player or nothing else is connected. With "Only control default", the
+     * player app is restarted if its player does not connect, and the player is switched on.
+     */
+    private void androidAutoConnected() {
+        if (carSession.markConnected()) {
+            updateMediaSession(); // hides Quit
+            androidAutoRefresh.startStatus();
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (!carSession.startIfDue(now)) {
+            return;
+        }
+        Utils.debug("Android Auto connected");
+        carResumeController.load();
+        getBrowseHelper().prefetchDailyLists();
+        androidAutoRefresh.scheduleRediscover();
+        // Queued before Android Auto's first loadChildren, so the root and its lists use a valid selection.
+        getBrowseExecutor().execute(() -> {
+            if (getBrowseHelper().ensureLibrarySelected()) {
+                handler.post(() -> {
+                    notifyChildrenChanged(LmsBrowseHelper.ROOT_ID);
+                    notifyChildrenChanged(LmsBrowseHelper.LIBRARIES_ID);
+                });
+            }
+        });
+
+        // The player app is only started when "Auto start player" is enabled, as on app start.
+        autoPlayerStarted = prefs.getBoolean(SettingsActivity.AUTO_START_PLAYER_APP_PREF_KEY, false) &&
+                new LocalPlayer(prefs, getApplicationContext()).start(true);
+        if (null!=restrictedPlayer()) {
+            // Only the default player may be used - the availability check waits for that one. It is switched on
+            // (and its app restarted if it doesn't connect) only if the player app was started here.
+            startPlayerAvailabilityCheck();
+            playerStartPending = autoPlayerStarted;
+            playerRestarts = 0;
+            nextPlayerRestart = now + PLAYER_RESTART_MS;
+            return;
+        }
+        cancelPlayerAvailabilityCheck();
+        androidAutoPlayerStartup.start(now);
+    }
+
+    // switchOn: the player is this phone's, whose app was started for this connect. Any other player (e.g. one at
+    // home, switched off on purpose) is only selected, not switched on.
+    private void useAutoPlayer(PlayerAvailability.Player player, boolean switchOn) {
+        boolean changed = !player.id.equals(MainActivity.activePlayer);
+        Utils.debug("Android Auto player " + player.name + ", id:" + player.id + (changed ? " (selected)" : ""));
+        MainActivity.activePlayer = player.id;
+        MainActivity.activePlayerName = player.name;
+        if (changed) {
+            saveSelectedPlayer(player.id);
+        }
+        cancelPlayerAvailabilityCheck();
+        // Always reconnect: the status subscription may have been made before the player existed in LMS,
+        // leaving it shown as disconnected.
+        cometClient.setPlayer(player.id);
+        cometClient.reconnect();
+        if (switchOn) {
+            powerOn(player);
+        }
+        updateMediaSession();
+        updateNotification();
+        notifyChildrenChanged(LmsBrowseHelper.PLAYERS_ID);
+    }
+
+    private void configurePlaybackVolume() {
+        boolean useHardwareVolume = prefs.getBoolean(SettingsActivity.HARDWARE_VOLUME_PREF_KEY, true);
+        if (lastUseHardwareVolume==null || lastUseHardwareVolume!=useHardwareVolume) {
+            lastUseHardwareVolume = useHardwareVolume;
+            if (useHardwareVolume) {
+                volumeProvider = null;
+                mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC);
+            } else {
+                volumeProvider = new VolumeProviderCompat(VolumeProviderCompat.VOLUME_CONTROL_ABSOLUTE,
+                        100, null!=lastStatus && lastStatus.volume>=0 ? lastStatus.volume : 50) {
+                    @Override
+                    public void onAdjustVolume(int direction) {
+                        Utils.debug(""+direction);
+                        if (direction > 0) {
+                            sendCommand(incVolumeCommand);
+                        } else if (direction < 0) {
+                            sendCommand(decVolumeCommand);
+                        }
+                    }
+
+                    @Override
+                    public void onSetVolumeTo(int volume) {
+                        Utils.debug(""+volume);
+                        sendCommand(new String[]{"mixer", "volume", Integer.toString(volume)});
+                        setCurrentVolume(volume);
+                    }
+                };
+                mediaSession.setPlaybackToRemote(volumeProvider);
+            }
+        } else if (null!=volumeProvider && null!=lastStatus && lastStatus.volume>=0) {
+            volumeProvider.setCurrentVolume(lastStatus.volume);
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private void createNotificationChannel() {
+        Utils.debug("");
+        notificationManager = NotificationManagerCompat.from(this);
+        NotificationChannel chan = new NotificationChannel(NOTIFICATION_CHANNEL_ID, getApplicationContext().getResources().getString(R.string.main_notification), NotificationManager.IMPORTANCE_LOW);
+        chan.setLightColor(Color.BLUE);
+        chan.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        chan.setShowBadge(false);
+        chan.enableLights(false);
+        chan.enableVibration(false);
+        chan.setSound(null, null);
+        notificationManager.createNotificationChannel(chan);
+        notificationBuilder = new NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID);
+    }
+
+    @NonNull
+    private PendingIntent getPendingIntent(@NonNull String action) {
+        Intent intent = new Intent(this, ControlService.class);
+        intent.setAction(action);
+        return PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private MediaStyle getMediaStyle() {
+        MediaStyle mediaStyle = new MediaStyle().setMediaSession(mediaSession.getSessionToken());
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            if (FULL_NOTIFICATION.equals(notificationType)) {
+                mediaStyle.setShowActionsInCompactView(0, 1, 2);
+            } else {
+                mediaStyle.setShowActionsInCompactView(1, 2, 3);
+            }
+        }
+        return mediaStyle;
+    }
+
+    @SuppressLint("MissingPermission")
+    private synchronized Notification updateNotification() {
+        Utils.debug("");
+        if (!Utils.notificationAllowed(this, NOTIFICATION_CHANNEL_ID)) {
+            return null;
+        }
+        try {
+            boolean isFull = FULL_NOTIFICATION.equals(notificationType);
+            Intent intent = new Intent(this, MainActivity.class);
+            PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, intent,
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : PendingIntent.FLAG_UPDATE_CURRENT);
+            boolean statusValid = false;
+            if (null!=lastStatus && lastStatus.id.equals(MainActivity.activePlayer)) {
+                statusValid = true;
+            } else {
+                lastStatus = null;
+            }
+            notificationBuilder
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setSmallIcon(R.drawable.ic_mono_icon)
+                    .setContentTitle(null==MainActivity.activePlayerName || MainActivity.activePlayerName.isEmpty() ? getResources().getString(R.string.no_player) : MainActivity.activePlayerName)
+                    .setCategory(Notification.CATEGORY_SERVICE)
+                    .setContentIntent(pendingIntent)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setVibrate(null)
+                    .setSound(null)
+                    .setShowWhen(false)
+                    .setStyle(getMediaStyle())
+                    .setChannelId(NOTIFICATION_CHANNEL_ID);
+
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                notificationBuilder.clearActions();
+                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_prev, "Previous", getPendingIntent(PREV_TRACK)));
+                if (!statusValid) {
+                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_play, "Play", getPendingIntent(PLAY_TRACK)));
+                    if (!isFull) {
+                        notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_pause, "Pause", getPendingIntent(PAUSE_TRACK)));
+                    }
+                } else if (lastStatus.isPlaying) {
+                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_pause, "Pause", getPendingIntent(PAUSE_TRACK)));
+                } else {
+                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_play, "Play", getPendingIntent(PLAY_TRACK)));
+                }
+                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_next, "Next", getPendingIntent(NEXT_TRACK)));
+                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_action_quit, getString(R.string.quit), getPendingIntent(QUIT_APP)));
+                notificationBuilder.setSubText(statusValid ? lastStatus.display() : getResources().getString(R.string.notification_meta_text));
+            } else {
+                notificationBuilder.clearActions();
+                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_prev, "Previous", getPendingIntent(PREV_TRACK)));
+                if (statusValid && lastStatus.isPlaying) {
+                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_pause, "Pause", getPendingIntent(PAUSE_TRACK)));
+                } else {
+                    notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_play, "Play", getPendingIntent(PLAY_TRACK)));
+                }
+                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_next, "Next", getPendingIntent(NEXT_TRACK)));
+                notificationBuilder.addAction(new NotificationCompat.Action(R.drawable.ic_action_quit, getString(R.string.quit), getPendingIntent(QUIT_APP)));
+                notificationBuilder.setSubText(statusValid ? lastStatus.display() : getResources().getString(R.string.notification_meta_text));
+            }
+
+            Notification notification = notificationBuilder.build();
+            Utils.debug("Build notification.");
+            notificationManager.notify(MSG_ID, notification);
+            return notification;
+        } catch (Exception e) {
+            Utils.error("Failed to create control notification", e);
+        }
+        return null;
+    }
+
+    public void quit() {
+        stopForegroundService();
+        new LocalPlayer(prefs, this).autoStop();
+        System.exit(0);
     }
 
     private void createNotification() {
@@ -648,15 +2084,12 @@ public class ControlService extends Service {
                 Utils.debug("startService");
                 startService(new Intent(this, ControlService.class));
             }
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 Utils.debug("ServiceCompat.startForeground");
                 ServiceCompat.startForeground(this, MSG_ID, notification, Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK : 0);
             }
             foregroundRefused = false;
         } catch (IllegalStateException e) {
-            // Android 12+ doesn't allow it from the background (ForegroundServiceStartNotAllowedException): after a
-            // crash Android restarts this sticky service in the background, and the exception crashed it again.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e instanceof ForegroundServiceStartNotAllowedException) {
                 Utils.warn("Can't start in the foreground from the background: " + e.getMessage());
                 foregroundRefused = true;
@@ -668,7 +2101,7 @@ public class ControlService extends Service {
 
     private void stopForegroundService() {
         Utils.debug("");
-        if (mediaSession!=null) {
+        if (null!=mediaSession) {
             mediaSession.setActive(false);
         }
         stopForeground(true);
@@ -682,6 +2115,7 @@ public class ControlService extends Service {
         @Override
         abstract public void onCallStateChanged(int state);
     }
+
     private boolean callStateListenerRegistered = false;
     private PhoneStateHandler phoneStateHandler = null;
     private final CallStateListener callStateListener = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) ?
@@ -708,7 +2142,7 @@ public class ControlService extends Service {
             : null;
 
     private void registerCallStateListener() {
-        Utils.debug("callStateListenerRegistered:"+callStateListenerRegistered);
+        Utils.debug("callStateListenerRegistered:" + callStateListenerRegistered);
         if (!callStateListenerRegistered) {
             TelephonyManager telephonyManager = (TelephonyManager) getSystemService(TELEPHONY_SERVICE);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -727,7 +2161,7 @@ public class ControlService extends Service {
     }
 
     private void unregisterCallStateListener() {
-        Utils.debug("callStateListenerRegistered:"+callStateListenerRegistered);
+        Utils.debug("callStateListenerRegistered:" + callStateListenerRegistered);
         if (callStateListenerRegistered) {
             TelephonyManager telephonyManager = (TelephonyManager) getSystemService(TELEPHONY_SERVICE);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
