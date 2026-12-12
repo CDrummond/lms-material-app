@@ -1,0 +1,10 @@
+在 Android 上以 WebView 封装的方式访问 Lyrion Music Server（原 Logitech Media Server）的 Material Skin 界面。
+
+需要在你的 LMS 上安装 Material Skin 插件，本应用才能正常工作；Material 不是必须设为默认皮肤。
+
+主要功能：
+• 全屏显示、页面缩放、屏幕常亮
+• 通过通知栏控制播放
+• 来电时暂停，通话结束后恢复播放器状态
+• 可选的展台模式，打开设置页需要输入 PIN（仅对本设备生效）
+• 横屏时交换音量键、锁屏显示、音量键直接调整设备音量等细节选项
