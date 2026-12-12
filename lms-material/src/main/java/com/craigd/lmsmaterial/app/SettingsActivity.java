@@ -7,6 +7,10 @@
 
 package com.craigd.lmsmaterial.app;
 
+import com.craigd.lmsmaterial.app.auto.AutoTabOrder;
+import com.craigd.lmsmaterial.app.auto.LmsBrowseHelper;
+import com.craigd.lmsmaterial.app.auto.TabOrderAdapter;
+
 import android.Manifest;
 import android.content.Context;
 import android.content.Intent;

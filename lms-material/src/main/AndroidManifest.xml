@@ -112,7 +112,7 @@
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
         <provider
-            android:name=".ArtworkProvider"
+            android:name=".auto.ArtworkProvider"
             android:authorities="${applicationId}.artwork"
             android:exported="true" />
         <provider

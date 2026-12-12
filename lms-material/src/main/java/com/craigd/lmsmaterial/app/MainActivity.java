@@ -7,6 +7,9 @@
 
 package com.craigd.lmsmaterial.app;
 
+import com.craigd.lmsmaterial.app.auto.LmsBrowseHelper;
+import com.craigd.lmsmaterial.app.auto.PlayerAvailability;
+
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.KeyguardManager;
@@ -102,7 +105,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String STARTPLAYER_URL = "mska://startplayer";
     public static final String LMS_USERNAME_KEY = "lms-username";
     public static final String LMS_PASSWORD_KEY = "lms-password";
-    static final String CURRENT_PLAYER_ID_KEY = "current_player_id";
+    public static final String CURRENT_PLAYER_ID_KEY = "current_player_id";
     private static final int PAGE_TIMEOUT = 5000; // ms
     private static final int PAGE_GIVE_UP_TIMEOUT = 35000; // ms, with a network connection
     private static final int DISCONNECT_TIMEOUT = 6; // seconds

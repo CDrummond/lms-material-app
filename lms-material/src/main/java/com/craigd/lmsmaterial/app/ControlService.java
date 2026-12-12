@@ -7,6 +7,26 @@
 
 package com.craigd.lmsmaterial.app;
 
+import com.craigd.lmsmaterial.app.auto.AndroidAutoAudible;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoBrowseCommands;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoConnection;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoPlayerStartup;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoQueue;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoQueueController;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoRefresh;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoResumeController;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoResumeGuard;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoResumeSeek;
+import com.craigd.lmsmaterial.app.auto.AndroidAutoSession;
+import com.craigd.lmsmaterial.app.auto.AutoTabOrder;
+import com.craigd.lmsmaterial.app.auto.CarResume;
+import com.craigd.lmsmaterial.app.auto.LmsBrowseHelper;
+import com.craigd.lmsmaterial.app.auto.PlayRequests;
+import com.craigd.lmsmaterial.app.auto.PlayerAvailability;
+import com.craigd.lmsmaterial.app.auto.Ratings;
+import com.craigd.lmsmaterial.app.auto.ReconnectStop;
+import com.craigd.lmsmaterial.app.auto.StuckTrack;
+
 import static com.craigd.lmsmaterial.app.MainActivity.LMS_PASSWORD_KEY;
 import static com.craigd.lmsmaterial.app.MainActivity.LMS_USERNAME_KEY;
 
