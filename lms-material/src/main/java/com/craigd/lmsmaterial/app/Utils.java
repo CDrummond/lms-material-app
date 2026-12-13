@@ -158,10 +158,10 @@ public class Utils {
     private static String logPrefix() {
         StackTraceElement st[] = Thread.currentThread().getStackTrace();
         if (null!=st && st.length>4) {
-            // Remove com.craigd.lmsmaterial.app. (a caller outside it, e.g. android.os.Handler in a unit test where
-            // the frames are one fewer, keeps its full name)
+            // A caller outside the app package keeps its full name.
             String name = st[4].getClassName();
-            return "["+(name.startsWith("com.craigd.lmsmaterial.app.") ? name.substring(27) : name)+"."+
+            String prefix = Utils.class.getPackage().getName()+".";
+            return "["+(name.startsWith(prefix) ? name.substring(prefix.length()) : name)+"."+
                     st[4].getMethodName()+"] ";
         }
         return "";
