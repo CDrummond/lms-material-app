@@ -7,6 +7,10 @@
 
 package com.craigd.lmsmaterial.app;
 
+import com.craigd.lmsmaterial.app.auto.AutoTabOrder;
+import com.craigd.lmsmaterial.app.auto.LmsBrowseHelper;
+import com.craigd.lmsmaterial.app.auto.TabOrderAdapter;
+
 import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
@@ -16,9 +20,11 @@ import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Toast;
@@ -35,7 +41,9 @@ import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceManager;
 import androidx.preference.SwitchPreferenceCompat;
+import androidx.recyclerview.widget.RecyclerView;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import io.github.muddz.styleabletoast.StyleableToast;
@@ -63,6 +71,8 @@ public class SettingsActivity extends AppCompatActivity {
     public static final String PLAYER_START_MENU_ITEM_PREF_KEY = "menu_start_player";
     public static final String STOP_APP_ON_QUIT_PREF_KEY = "stop_app_on_quit";
     public static final String SWAP_VOL_KEYS_PREF_KEY = "swap_vol_keys";
+    public static final String IGNORE_CONNECT_PLAY_PREF_KEY = "auto_ignore_connect_play";
+    public static final String RESUME_ON_CONNECT_PREF_KEY = "auto_resume_on_connect";
     public static final int PERMISSION_READ_PHONE_STATE = 1;
     public static final int PERMISSION_POST_NOTIFICATIONS = 2;
     public static final int PERMISSION_NOTIFS_AND_READ_PHONE_STATE = 3;
@@ -306,6 +316,18 @@ public class SettingsActivity extends AppCompatActivity {
                         layout.setOrientation(LinearLayout.VERTICAL);
                         layout.setPadding(padding, padding, padding, padding / 2);
                         layout.addView(input);
+                        String currentPlayer = MainActivity.activePlayerName;
+                        if (null != currentPlayer && !currentPlayer.isEmpty()) {
+                            Button useCurrent = new Button(getContext(), null, android.R.attr.borderlessButtonStyle);
+                            useCurrent.setText(getString(R.string.use_current_player, currentPlayer));
+                            useCurrent.setOnClickListener(v -> {
+                                input.setText(currentPlayer);
+                                input.setSelection(currentPlayer.length());
+                            });
+                            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                            params.gravity = Gravity.END;
+                            layout.addView(useCurrent, params);
+                        }
                         builder.setView(layout);
 
                         builder.setPositiveButton(R.string.ok, (dialog, which) -> {
@@ -319,6 +341,30 @@ public class SettingsActivity extends AppCompatActivity {
                         builder.setNegativeButton(R.string.cancel, (dialog, which) -> dialog.cancel());
 
                         builder.show();
+                    }
+                    return true;
+                });
+            }
+
+            final Preference tabOrderButton = getPreferenceManager().findPreference(AutoTabOrder.PREF_KEY);
+            if (tabOrderButton != null) {
+                updateTabOrderSummary(tabOrderButton);
+                tabOrderButton.setOnPreferenceClickListener(arg0 -> {
+                    showTabOrderDialog(tabOrderButton);
+                    return true;
+                });
+            }
+
+            final SwitchPreferenceCompat rediscoverPref = getPreferenceManager().findPreference(LmsBrowseHelper.SHOW_REDISCOVER_PREF_KEY);
+            if (rediscoverPref != null) {
+                if (rediscoverPref.isChecked()) {
+                    checkRediscoverPlugin(rediscoverPref, false);
+                }
+                rediscoverPref.setOnPreferenceChangeListener((pref, newValue) -> {
+                    if (Boolean.TRUE.equals(newValue)) {
+                        checkRediscoverPlugin(rediscoverPref, true);
+                    } else {
+                        rediscoverPref.setSummary(R.string.auto_show_rediscover_summary);
                     }
                     return true;
                 });
@@ -389,6 +435,95 @@ public class SettingsActivity extends AppCompatActivity {
 
         private void updateKioskSummary(Preference pref, SharedPreferences prefs) {
             pref.setSummary(KioskMode.isEnabled(prefs) ? R.string.kiosk_mode_enabled_summary : R.string.kiosk_mode_summary);
+        }
+
+        private String tabLabel(String tab) {
+            switch (tab) {
+                case AutoTabOrder.ALBUMS: return getString(R.string.auto_tab_albums);
+                case AutoTabOrder.ARTISTS: return getString(R.string.auto_tab_artists);
+                case AutoTabOrder.FAVORITES: return getString(R.string.auto_tab_favorites);
+                case AutoTabOrder.PLAYLISTS: return getString(R.string.auto_tab_playlists);
+                case AutoTabOrder.PLAYERS: return getString(R.string.auto_tab_players);
+                case AutoTabOrder.LIBRARIES: return getString(R.string.auto_tab_libraries);
+                case AutoTabOrder.COPY_QUEUE: return getString(R.string.auto_tab_copy_queue);
+                default: return tab;
+            }
+        }
+
+        /**
+         * "Show Rediscover Albums list" needs the Rediscover Releases plugin on the server: if LMS says it
+         * doesn't have it, warn in the summary, and with a dialog when the setting has just been switched on.
+         */
+        private void checkRediscoverPlugin(SwitchPreferenceCompat pref, boolean justEnabled) {
+            if (null==getContext()) {
+                return;
+            }
+            JsonRpc rpc = new JsonRpc(getContext());
+            new Thread(() -> {
+                Boolean installed = LmsBrowseHelper.rediscoverPluginInstalled(rpc);
+                if (null==getActivity()) {
+                    return;
+                }
+                getActivity().runOnUiThread(() -> {
+                    if (!isAdded() || !pref.isChecked()) {
+                        return;
+                    }
+                    if (Boolean.FALSE.equals(installed)) {
+                        pref.setSummary(R.string.rediscover_plugin_missing_summary);
+                        if (justEnabled) {
+                            new AlertDialog.Builder(requireContext())
+                                    .setTitle(R.string.rediscover_plugin_missing_title)
+                                    .setMessage(getString(R.string.rediscover_plugin_missing, getString(R.string.rediscover_repo_url)))
+                                    .setPositiveButton(R.string.ok, null)
+                                    .show();
+                        }
+                    } else {
+                        pref.setSummary(R.string.auto_show_rediscover_summary);
+                        if (null==installed && justEnabled) {
+                            StyleableToast.makeText(requireContext(), getString(R.string.rediscover_plugin_unknown), Toast.LENGTH_LONG, R.style.toast).show();
+                        }
+                    }
+                });
+            }, "RediscoverCheck").start();
+        }
+
+        private void updateTabOrderSummary(Preference pref) {
+            if (getContext()==null) {
+                return;
+            }
+            SharedPreferences sharedPreferences = PreferenceManager.getDefaultSharedPreferences(getContext());
+            List<String> labels = new ArrayList<>();
+            for (String tab : AutoTabOrder.parse(sharedPreferences.getString(AutoTabOrder.PREF_KEY, null))) {
+                labels.add(tabLabel(tab));
+            }
+            pref.setSummary(String.join(", ", labels));
+        }
+
+        private void showTabOrderDialog(Preference pref) {
+            if (getContext()==null) {
+                return;
+            }
+            SharedPreferences sharedPreferences = PreferenceManager.getDefaultSharedPreferences(getContext());
+            List<String> order = AutoTabOrder.parse(sharedPreferences.getString(AutoTabOrder.PREF_KEY, null));
+            int padding = getResources().getDimensionPixelOffset(R.dimen.dlg_padding);
+            RecyclerView list = new RecyclerView(getContext());
+            list.setPadding(padding, padding / 2, padding / 2, 0);
+            list.setClipToPadding(false);
+            new TabOrderAdapter(order, this::tabLabel).attachTo(list);
+
+            AlertDialog.Builder builder = new AlertDialog.Builder(getContext());
+            builder.setTitle(R.string.auto_tab_order);
+            builder.setView(list);
+            builder.setPositiveButton(R.string.ok, (dialog, which) -> {
+                sharedPreferences.edit().putString(AutoTabOrder.PREF_KEY, AutoTabOrder.serialize(order)).apply();
+                updateTabOrderSummary(pref);
+            });
+            builder.setNeutralButton(R.string.reset, (dialog, which) -> {
+                sharedPreferences.edit().putString(AutoTabOrder.PREF_KEY, AutoTabOrder.serialize(AutoTabOrder.DEFAULT)).apply();
+                updateTabOrderSummary(pref);
+            });
+            builder.setNegativeButton(R.string.cancel, (dialog, which) -> dialog.cancel());
+            builder.show();
         }
 
         @Override

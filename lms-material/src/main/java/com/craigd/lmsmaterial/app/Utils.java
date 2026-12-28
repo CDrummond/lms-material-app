@@ -158,8 +158,11 @@ public class Utils {
     private static String logPrefix() {
         StackTraceElement st[] = Thread.currentThread().getStackTrace();
         if (null!=st && st.length>4) {
-            // Remove com.craigd.lmsmaterial.app.
-            return "["+st[4].getClassName().substring(27)+"."+st[4].getMethodName()+"] ";
+            // A caller outside the app package keeps its full name.
+            String name = st[4].getClassName();
+            String prefix = Utils.class.getPackage().getName()+".";
+            return "["+(name.startsWith(prefix) ? name.substring(prefix.length()) : name)+"."+
+                    st[4].getMethodName()+"] ";
         }
         return "";
     }
