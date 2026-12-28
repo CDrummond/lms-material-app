@@ -1,5 +1,5 @@
 <resources>
-    <string name="title_activity_settings">Options</string>
+    <string name="title_activity_settings">Options de l\'appli</string>
     <string name="app_name">Lyrion</string>
     <string name="server_settings">Serveur</string>
     <string name="discover">Appuyer ici pour rechercher le serveur</string>
@@ -19,6 +19,8 @@
     <string name="scale">Échelle</string>
     <string name="scale_summary">Règle le niveau de zoom.\n\nREMARQUE : vous pourriez avoir à redémarrer l\'application pour que la modification soit correcte.</string>
     <string name="waiting_for_network">En attente du réseau</string>
+    <string name="still_connecting">Connexion au serveur Lyrion…</string>
+    <string name="open_settings">Accéder aux options</string>
     <string name="server_address">Adresse IP ou nom du serveur</string>
     <string name="ok">OK</string>
     <string name="cancel">Annuler</string>
@@ -82,4 +84,6 @@
     <string name="kiosk_wrong_pin">Code PIN erroné</string>
     <string name="kiosk_pin_too_short">Le code PIN doit comporter au moins 4 chiffres</string>
     <string name="kiosk_pin_mismatch">Les codes PIN ne correspondent pas</string>
+    <string name="swap_vol_keys">Inverser touches volume en mode paysage</string>
+    <string name="swap_vol_keys_summary">Lorsque l\'appareil est en mode paysage, appuyer sur la touche de diminution du volume augmente le volume de la platine, et inversement.</string>
 </resources>
